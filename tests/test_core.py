@@ -476,3 +476,46 @@ def test_recover_local_deletions_in_mirror_mode(w):
     w.use("a"); assert c.recover_pending(w.pairs["a"], st["pending_id"]) == 25
     assert len(w.tree(a)) == 30 and len(w.tree(w.nas)) == 30
     w.sync("a"); assert len(w.tree(w.nas)) == 30
+
+
+def test_ratio_counts_only_synced_files(w):
+    ign = c.DEFAULT_IGNORE + ["*.cache"]
+    a, b = w.add("a", ignore=ign), w.add("b", ignore=ign)
+    for i in range(10): put(a / f"{i}.txt", "x", -50)
+    w.sync("a", "b")
+    for i in range(100): put(b / f"c/{i}.cache", "x")                 # ignored: never synced
+    for i in range(7): (w.nas / f"{i}.txt").unlink()                    # 7 of the 10 synced files
+    st = w.sync("b", expect="approval"); assert st["pending_count"] == 7 and len(w.tree(b)) == 110
+
+
+def test_deleted_folder_counts_everything_it_removes(w):
+    """Unison removes a folder deleted on the NAS together with the ignored files inside it here,
+    which were never on the NAS and have no backup. They count as deletions."""
+    a, b = w.add("a"), w.add("b")
+    for i in range(30): put(a / f"keep/{i}.txt", "x", -50)
+    for i in range(3): put(a / f"m/{i}.txt", "x", -50)
+    w.sync("a", "b")
+    for i in range(40): put(b / f"m/#recycle/{i}", "x")                 # ignored: only on this machine
+    shutil.rmtree(w.nas / "m")
+    st = w.sync("b", expect="approval"); assert st["pending_count"] == 43 and len(list((b / "m").rglob("*"))) == 44
+
+
+@pytest.mark.parametrize("rel,ignored", [
+    ("x.tmp", True), ("deep/er/x.tmp", True), (".x.tmp", False), ("d.tmp/in.txt", True),
+    ("a[1].txt", True), ("a1.txt", False), ("Thumbs.db", True), ("#recycle/f", True), ("keep.txt", False),
+    (".nas-sync-id", True), (".nas-sync-trash/x", True), ("sub/.nas-sync-part-1a2b", True),
+])
+def test_ignore_rules_match_unison(rel, ignored):
+    m = c.ignore_matcher(c.DEFAULT_IGNORE + ["*.tmp", "a[1].txt"])
+    assert m(rel) == ignored
+
+
+def test_unreadable_folder_is_not_guessed(tmp_path):
+    (tmp_path / "locked").mkdir(); (tmp_path / "locked" / "f").write_text("x"); (tmp_path / "locked").chmod(0)
+    try:
+        with pytest.raises(c.SyncError):
+            c.synced_files(str(tmp_path), c.ignore_matcher([]))
+        with pytest.raises(c.SyncError):
+            c.files_under(str(tmp_path), "locked")
+    finally:
+        (tmp_path / "locked").chmod(0o755)

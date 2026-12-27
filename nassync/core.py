@@ -435,12 +435,62 @@ def walk_files(root: str, skip: tuple = (TRASH,)) -> dict[str, tuple[int, int]]:
     return out
 
 
+def _name_re(pat: str) -> re.Pattern:
+    """A Unison "Name" pattern as profiles get it from write_profile(): * and ? are the only wildcards,
+    and a * at the start doesn't match a leading dot."""
+    out = []
+    for i, ch in enumerate(pat):
+        out.append(("(?!\\.)[^/]*" if i == 0 else "[^/]*") if ch == "*" else "[^/]" if ch == "?" else re.escape(ch))
+    return re.compile("".join(out) + r"\Z")
+
+
+def ignore_matcher(patterns: list[str]):
+    """rel -> True if Unison ignores it (or something it is inside), with the rules write_profile() sets."""
+    names = [_name_re(p.strip()) for p in [*patterns, f".{APP}-part-*", f".{APP}-test-*"] if p.strip()]
+
+    def ignored(rel: str) -> bool:
+        parts = rel.split("/")
+        if parts[0] in (MARKER, TRASH):
+            return True
+        return any(r.match(part) for part in parts for r in names)
+    return ignored
+
+
+def synced_files(root: str, ignored, rel: str = "") -> list[str]:
+    """Files and links under root/rel that Unison syncs. Raises SyncError if any folder can't be read,
+    so that a count is never a guess."""
+    start = os.path.join(root, rel) if rel else root
+    if rel and ignored(rel):
+        return []
+    if rel and (os.path.islink(start) or not os.path.isdir(start)):
+        return [rel] if os.path.lexists(start) else []
+
+    def fail(e: OSError) -> None:
+        raise SyncError(f"Couldn't read {e.filename} to count its files ({e.strerror}). Nothing was changed.")
+    out = []
+    for base, dirs, files in os.walk(start, onerror=fail):
+        here = os.path.relpath(base, root)
+        here = "" if here == "." else here
+        keep = []
+        for d in dirs:
+            r = os.path.join(here, d) if here else d
+            if ignored(r):
+                continue
+            if os.path.islink(os.path.join(base, d)):
+                out.append(r)
+            else:
+                keep.append(d)
+        dirs[:] = keep
+        out += [r for f in files if not ignored(r := (os.path.join(here, f) if here else f))]
+    return out
+
+
 def compare(local: str, remote: str, ignore: list[str]) -> dict:
     """What a first sync would move. Compares size and date only."""
-    import fnmatch
+    ign = ignore_matcher(ignore)
 
     def keep(p: str) -> bool:
-        return not any(fnmatch.fnmatchcase(part, pat) for part in p.split("/") for pat in ignore)
+        return not ign(p)
 
     a = {k: v for k, v in walk_files(local).items() if keep(k)} if os.path.isdir(local) else {}
     b = {k: v for k, v in walk_files(remote).items() if keep(k)} if os.path.isdir(remote) else {}
@@ -641,17 +691,6 @@ def sort_plan(items: list[dict]) -> dict:
     return out
 
 
-def count_files(root: str, paths: list[str]) -> int:
-    n = 0
-    for rel in paths:
-        p = os.path.join(root, rel)
-        if os.path.isdir(p) and not os.path.islink(p):
-            n += sum(len(f) for _, _, f in os.walk(p))
-        elif os.path.lexists(p):
-            n += 1
-    return n
-
-
 # ---------------------------------------------------------------- approvals
 SIDES = ("local", "nas")
 APPROVAL_ID = re.compile(r"^[0-9a-f]{16}$")
@@ -666,8 +705,10 @@ def files_under(root: str, rel: str) -> list[str]:
     p = os.path.join(root, rel)
     if not os.path.isdir(p) or os.path.islink(p):
         return [rel] if os.path.lexists(p) else []
+    def fail(e: OSError) -> None:
+        raise SyncError(f"Couldn't read {e.filename} to check what is in it ({e.strerror}). Nothing was changed.")
     out = []
-    for base, dirs, files in os.walk(p):
+    for base, dirs, files in os.walk(p, onerror=fail):
         out += [os.path.relpath(os.path.join(base, f), root) for f in files]
         out += [os.path.relpath(os.path.join(base, d), root) for d in dirs if os.path.islink(os.path.join(base, d))]
     return sorted(out)
@@ -854,15 +895,21 @@ def run(pair: Pair, approve: str | None = None, preview: bool = False, full: boo
 
         stats = {"kept": sets["kept"], "stuck": sets["stuck"]}
         if asked:
-            n_del = count_files(pair.local, sets["del_local"]) + count_files(pair.remote, sets["del_remote"])
+            # Per side that loses files. The total is what Unison syncs there. The deletions are everything
+            # that would disappear: Unison removes a deleted folder with the ignored files inside it too.
+            ign = ignore_matcher(pair.ignore)
+            per_side = {side: sum(len(files_under(_side_root(pair, side), x)) for x in sets[key])
+                        for side, key in (("local", "del_local"), ("nas", "del_remote"))}
+            n_del = sum(per_side.values())
             if preview:
                 say("q\n")
                 proc.wait(30)
                 return finish(before.get("status") or "never", before.get("message", ""),
                               preview={**{k: v[:500] for k, v in sets.items()}, "n_delete": n_del, "time": time.time()},
                               **stats)
-            total = len(walk_files(pair.local)) if n_del else 0
-            risky = n_del > pair.max_delete or (n_del >= 5 and n_del * 2 >= total) or (emptied and n_del > 0)
+            share = any(n >= 5 and n * 2 >= len(synced_files(_side_root(pair, side), ign))
+                        for side, n in per_side.items() if n)
+            risky = n_del > pair.max_delete or share or (emptied and n_del > 0)
             if risky and not (approved and deletions_covered(pair, sets, approved)):
                 manifest = deletion_manifest(pair, sets)
                 say("q\n")
