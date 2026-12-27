@@ -225,11 +225,11 @@ def test_units(w, host_guard):
         "systemctl --user disable --now nas-sync-docs.timer", "systemctl --user daemon-reload"]
 
 
-def test_put_back_on_nas(w):
+def test_put_back_a_deleted_folder(w):
     a, b, _ = three(w)
     for i in range(30): put(a / f"m/{i}.txt", str(i), -50)
     w.sync("a", "b"); shutil.rmtree(w.nas / "m"); st = w.sync("b", expect="approval")
-    c.put_back_on_nas(w.pairs["b"], st["pending"])
+    w.use("b"); assert c.recover_pending(w.pairs["b"], st["pending_id"]) == 1     # one folder item
     assert w.sync("b")["status"] == "ok" and w.sync("a")["status"] == "ok" and len(w.tree(a)) == len(w.tree(b)) == 33
 
 
@@ -453,3 +453,26 @@ def test_cli_approves_by_id(w, capsys):
     assert cli.main() == 1 and len(w.tree(b)) == 33
     w.mp.setattr(sys, "argv", ["nas-sync", "run", "docs", "--approve", aid])
     assert cli.main() == 0 and len(w.tree(b)) == 3
+
+
+def test_recover_520_nas_deletions(w):
+    a, b, _ = three(w)
+    for i in range(520): put(a / f"m/{i:03}.txt", str(i), -50)
+    put(a / "m/stay.txt", "s", -50)
+    w.sync("a", "b")
+    for i in range(520): (w.nas / f"m/{i:03}.txt").unlink()          # one by one: 520 separate items
+    st = w.sync("b", expect="approval"); assert st["pending_count"] == 520 and len(st["pending"]) == 500
+    w.use("b"); assert c.recover_pending(w.pairs["b"], st["pending_id"]) == 520
+    assert len(w.tree(w.nas / "m")) == 521
+    w.sync("b", "a"); assert len(w.tree(a)) == len(w.tree(b)) == 524
+
+
+def test_recover_local_deletions_in_mirror_mode(w):
+    a = w.add("a", protect=False); w.add("b", protect=False)
+    for i in range(30): put(a / f"{i}.txt", "x", -50)
+    w.sync("a", "b")
+    for i in range(25): (a / f"{i}.txt").unlink()                     # deleted here: would go from the NAS
+    st = w.sync("a", expect="approval"); assert len(w.tree(w.nas)) == 30
+    w.use("a"); assert c.recover_pending(w.pairs["a"], st["pending_id"]) == 25
+    assert len(w.tree(a)) == 30 and len(w.tree(w.nas)) == 30
+    w.sync("a"); assert len(w.tree(w.nas)) == 30

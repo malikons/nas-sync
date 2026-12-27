@@ -700,16 +700,22 @@ def approve_paths(pair: Pair, side: str, rels: list[str]) -> str:
     return save_approval(pair, [{"side": side, "path": r, "files": files_under(root, r)} for r in rels])
 
 
-def load_approval(pair: Pair, aid: str) -> set[tuple[str, str]]:
+def load_manifest(pair: Pair, aid: str) -> list[dict]:
     if not APPROVAL_ID.match(aid or ""):
-        raise SyncError("That approval isn't valid. Review the deletions again.")
+        raise SyncError("That list of deletions isn't valid. Review the deletions again.")
     try:
         items = json.loads((pair.dir / "approvals" / f"{aid}.json").read_text(encoding="utf-8",
                                                                              errors="surrogateescape"))["items"]
+        if not isinstance(items, list):
+            raise TypeError
     except (OSError, ValueError, KeyError, TypeError):
-        raise SyncError("That approval can't be found. Review the deletions again.")
+        raise SyncError("That list of deletions can't be found. Review the deletions again.")
+    return [it for it in items if isinstance(it, dict) and it.get("side") in SIDES and isinstance(it.get("path"), str)]
+
+
+def load_approval(pair: Pair, aid: str) -> set[tuple[str, str]]:
     out = set()
-    for it in items:
+    for it in load_manifest(pair, aid):
         if it.get("side") in SIDES:
             out.add((it["side"], it["path"]))
             out.update((it["side"], f) for f in it.get("files", []))
@@ -869,8 +875,9 @@ def run(pair: Pair, approve: str | None = None, preview: bool = False, full: boo
                 again = " Some of them weren't in what you approved." if approved else ""
                 return finish("approval", f"{n_del} files were {where}. Nothing was changed.{again} "
                                           "Review and approve first.",
-                              pending=(sets["del_local"] + sets["del_remote"])[:500], pending_count=n_del,
-                              pending_id=pid_, **stats)
+                              pending=[x["path"] for x in manifest][:500],
+                              pending_sides=[x["side"] for x in manifest][:500],
+                              pending_count=n_del, pending_id=pid_, **stats)
             say("y\n" if buf.endswith(PROCEED_Q) else "g\n")
             write_state(pair, phase="Copying changes")
             shown = 0.0
@@ -917,7 +924,7 @@ def run(pair: Pair, approve: str | None = None, preview: bool = False, full: boo
         # Exit 1 is normal when local deletions are kept on the NAS: accept it only if that is all it skipped
         good = not failed and not fatal and (rc == 0 or (rc == 1 and only_kept_skipped(buf, sets["kept"])))
         extra = dict(failed=failed, last_ok=time.time() if good else before.get("last_ok"),
-                     pending=[], pending_count=0, pending_id=None, last=done, preview=None, **stats)
+                     pending=[], pending_sides=[], pending_count=0, pending_id=None, last=done, preview=None, **stats)
         if good:
             return finish("ok", "", **extra)
         if rc == 2 or failed:
@@ -1053,13 +1060,20 @@ def bring_back(pair: Pair, rel: str) -> None:
     _copy(src, _safe(pair.local, rel))
 
 
-def put_back_on_nas(pair: Pair, rels: list[str]) -> None:
-    """Undo a deletion on the NAS from this machine's copies."""
+def recover_pending(pair: Pair, aid: str) -> int:
+    """Undo every deletion in a stored list, each in its own direction: what vanished from the NAS is
+    copied back there from this machine, what vanished here is copied back here from the NAS.
+    Uses the whole list, never the shortened one shown on screen. Returns how many items were put back."""
     need_nas(pair)
-    for rel in rels:
-        src = _safe(pair.local, rel)
-        if os.path.lexists(src):
-            _copy(src, _safe(pair.remote, rel))
+    n = 0
+    for it in load_manifest(pair, aid):
+        rel = it["path"]
+        src, dst = ((pair.local, pair.remote) if it["side"] == "local" else (pair.remote, pair.local))
+        s_, d_ = _safe(src, rel), _safe(dst, rel)
+        if os.path.lexists(s_):
+            _copy(s_, d_)
+            n += 1
+    return n
 
 
 def list_trash(pair: Pair) -> list[dict]:

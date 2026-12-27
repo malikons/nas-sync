@@ -935,17 +935,33 @@ class Review(Sub):
         self.n_delete = st.get("pending_count", 0) if st.get("status") == "approval" else 0
         self.pending_id = st.get("pending_id") if self.n_delete else None     # exactly the list shown here
         pend = st.get("pending", []) if self.n_delete else []
+        sides = st.get("pending_sides") or ["local"] * len(pend)
+        self.sides = set(sides[:len(pend)])
         path = lambda i: (show(i["path"]),)
-        self.query_one("#delete-lead", Static).update(
-            f"{plural(self.n_delete, 'file')} disappeared from the NAS. This computer still has them, and nothing was changed."
-            if self.n_delete else "No large deletes are waiting.")
-        self.query_one("#pending", PickTable).fill(["Would be removed here"], [{"path": p} for p in pend], path)
+        n = plural(self.n_delete, "file")
+        lead = ("No large deletes are waiting." if not self.n_delete else
+                f"{n} disappeared from the NAS. This computer still has them, and nothing was changed."
+                if self.sides == {"local"} else
+                f"{n} were deleted on this computer and would be removed from the NAS too. The NAS still has them, "
+                "and nothing was changed." if self.sides == {"nas"} else
+                f"{n} were deleted on one side and would be removed from the other too. Nothing was changed.")
+        if self.n_delete > len(pend):
+            lead += f" The first {len(pend)} are listed; putting them back or approving covers all {self.n_delete}."
+        self.query_one("#delete-lead", Static).update(lead)
+        where = {"local": "This computer", "nas": "The NAS"}
+        self.query_one("#pending", PickTable).fill(["Would be removed", "From"],
+                                                   [{"path": p, "side": sd} for p, sd in zip(pend, sides)],
+                                                   lambda i: (show(i["path"]), where.get(i["side"], "")))
+        self.query_one("#putback", Button).label = ("Put them back on the NAS" if self.sides == {"local"} else
+                                                    "Copy them back here" if self.sides == {"nas"} else "Put them all back")
+        self.query_one("#approve", Button).label = ("Remove them here too" if self.sides == {"local"} else
+                                                    "Remove them from the NAS too" if self.sides == {"nas"} else
+                                                    "Remove them on both sides")
         self.query_one("#kept", PickTable).fill(["File or folder"], [{"path": p} for p in st.get("kept", [])], path)
         self.query_one("#problems", PickTable).fill(
             ["File or folder"], [{"path": p} for p in [*st.get("failed", []), *st.get("stuck", [])]], path)
         for b in ("#putback", "#approve"):
-            self.query_one(b, Button).disabled = not pend
-        self.query_one("#approve", Button).disabled = not (pend and self.pending_id)
+            self.query_one(b, Button).disabled = not (pend and self.pending_id)
         for b in ("#bring", "#everywhere"):
             self.query_one(b, Button).disabled = not st.get("kept")
         self._conflicts(first, bool(pend), bool(st.get("kept")))
@@ -984,18 +1000,23 @@ class Review(Sub):
         b, p = e.button.id, self.pair
         pick = lambda id_: self.query_one(id_, PickTable).chosen()
         if b == "putback":
-            rels = core.read_state(p).get("pending", [])
-            self.act("Putting the files back on the NAS.", lambda: core.put_back_on_nas(p, rels))
+            aid = self.pending_id       # the whole stored list, each item back where it disappeared
+            self.act("Putting the files back.", lambda: core.recover_pending(p, aid))
         elif b == "approve":
             aid = self.pending_id       # the list on screen: deletions that weren't shown here stay blocked
 
             def go(yes: bool | None) -> None:
                 if yes:
                     self.act("Approved. Removing them here.", lambda: None, ("--approve", aid))
-            self.app.push_screen(Ask(f"Remove {plural(self.n_delete, 'file')} from this computer?",
-                                     "They're already gone from the NAS. " + (f"This computer keeps the last {p.versions} versions of "
-                                     "each one under Recover." if p.versions else "This folder keeps no old versions, so you can't undo this."),
-                                     "Remove them", danger=True), go)
+            keeps = (f"This computer keeps the last {p.versions} versions of each one it removes, under Recover."
+                     if p.versions else "This folder keeps no old versions, so you can't undo this.")
+            if self.sides == {"local"}:
+                title, body = f"Remove {plural(self.n_delete, 'file')} from this computer?", "They're already gone from the NAS. "
+            else:
+                title = f"Remove {plural(self.n_delete, 'file')} on both sides?" if self.sides != {"nas"} else \
+                    f"Remove {plural(self.n_delete, 'file')} from the NAS?"
+                body = "Files removed from the NAS go from your other computers too. "
+            self.app.push_screen(Ask(title, body + keeps, "Remove them", danger=True), go)
         elif b in ("keepcur", "usecopy") and pick("#conflicts"):
             got = pick("#conflicts")
 
