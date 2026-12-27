@@ -74,7 +74,6 @@ def test_ignored(w):
     assert len(w.tree(w.nas)) == 3
 
 
-@pytest.mark.xfail(strict=True, reason="kept-only exit 1 is accepted again in step 4")
 def test_local_delete_stays_and_bring_back(w):
     a, b, _ = three(w)
     (a / "one.txt").unlink(); shutil.rmtree(a / "sub dir")
@@ -151,7 +150,6 @@ def test_wiped_small_share(w):
     w.sync("b", approve=7); assert w.tree(b) == []
 
 
-@pytest.mark.xfail(strict=True, reason="kept-only exit 1 is accepted again in step 4")
 def test_kept_items_plus_changes_together(w):
     a, b, _ = three(w)
     (a / "one.txt").unlink(); put(a / "new.txt", "n"); put(b / "bnew.txt", "n"); w.sync("b")
@@ -359,3 +357,39 @@ def test_emptied_here_but_all_kept_on_nas_goes_ahead(w):
     fake_unison(w, BIGDEL + "printf 'My Docs        Sync               \\ndeleted  <=?=>            a.txt  \\n\\n"
                 "0 items will be synced, 1 skipped\\n\\nProceed with propagating updates? [] '; " + GO + "; exit 0")
     w.sync("a"); assert gone.exists()
+
+
+NODEL = "would delete a file with nodeletion or nodeletionpartial set"
+KEPT_PLAN = ["deleted  <=?=>            a (1).txt  ", "new file ---->            n.txt  ", "",
+             "1 item will be synced, 1 skipped"]
+
+
+def finish_lines(lines, rc):
+    return "printf '\\nPropagating updates\\n'; printf '%s\\n' " + " ".join(shlex_q(x) for x in lines) + f"; exit {rc}"
+
+
+@pytest.mark.parametrize("after,ok", [
+    (["Synchronization complete at 12:00:00  (1 item transferred, 1 skipped, 0 failed)",
+      f"  skipped: a (1).txt ({NODEL})"], True),
+    (["Synchronization complete at 12:00:00  (1 item transferred, 2 skipped, 0 failed)",
+      f"  skipped: a (1).txt ({NODEL})", f"  skipped: n.txt ({NODEL})"], False),          # one more
+    (["Synchronization complete at 12:00:00  (1 item transferred, 1 skipped, 0 failed)",
+      f"  skipped: other.txt ({NODEL})"], False),                                          # a different one
+    (["Synchronization complete at 12:00:00  (1 item transferred, 1 skipped, 0 failed)",
+      "  skipped: a (1).txt (the file changed during synchronization)"], False),           # another reason
+    (["Synchronization complete at 12:00:00  (1 item transferred, 2 skipped, 0 failed)",
+      f"  skipped: a (1).txt ({NODEL})"], False),                                          # count disagrees
+    (["Synchronization complete at 12:00:00  (1 item transferred, 1 skipped, 0 failed)"], False),  # none named
+])
+def test_exit_1_ok_only_for_kept_deletions(w, after, ok):
+    w.add("a"); w.use("a"); c.write_state(w.pairs["a"], last_ok=123.0)
+    fake_plan(w, KEPT_PLAN, tail=finish_lines(after, 1))
+    st = w.sync("a", expect="ok" if ok else "error")
+    assert (st["last_ok"] > 123.0) == ok and st["kept"] == ["a (1).txt"]
+
+
+def test_exit_1_without_kept_items_is_not_ok(w):
+    w.add("a")
+    fake_plan(w, ["new file ---->            n.txt  ", "", "1 item will be synced, 0 skipped"],
+              tail=finish_lines(["Synchronization complete at 12:00:00  (1 item transferred, 0 skipped, 0 failed)"], 1))
+    w.sync("a", expect="error")

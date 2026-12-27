@@ -539,6 +539,24 @@ SUMMARY_RE = re.compile(r"^(\d+) items? will be synced, (\d+) skipped$")
 BYTES_RE = re.compile(r"^\S+ \S*B to be synced from .+ to .+$")
 
 
+NODELETE_REASON = "would delete a file with nodeletion or nodeletionpartial set"
+DONE_RE = re.compile(r"^Synchronization complete at .*\((\d+) items? transferred, (\d+) skipped, (\d+) failed\)\s*$",
+                     re.M)
+
+
+def only_kept_skipped(output: str, kept: list[str]) -> bool:
+    """True if Unison skipped exactly the local deletions that are kept on the NAS, and nothing else."""
+    done = DONE_RE.findall(output)
+    lines = re.findall(r"^\s*skipped: (.*)$", output, re.M)
+    suffix = f" ({NODELETE_REASON})"
+    if not kept or len(done) != 1 or int(done[0][2]) or int(done[0][1]) != len(lines):
+        return False
+    if not all(x.endswith(suffix) for x in lines):
+        return False
+    named = [x[:-len(suffix)] for x in lines]
+    return len(named) == len(set(named)) and set(named) == set(kept)
+
+
 class PlanError(SyncError):
     def __init__(self, why: str):
         super().__init__(f"Unison's list of changes couldn't be read ({why}). Nothing was changed.")
@@ -810,7 +828,8 @@ def run(pair: Pair, approve: int = 0, preview: bool = False, full: bool = False,
         if plan and (any(done.values()) or failed):
             _add_history(pair, {"time": started, "seconds": round(time.time() - started, 1), **done,
                                 "failed": failed[:100], "items": {k: sets[k][:200] for k in done}})
-        good = rc == 0 and not failed and not fatal
+        # Exit 1 is normal when local deletions are kept on the NAS: accept it only if that is all it skipped
+        good = not failed and not fatal and (rc == 0 or (rc == 1 and only_kept_skipped(buf, sets["kept"])))
         extra = dict(failed=failed, last_ok=time.time() if good else before.get("last_ok"),
                      pending=[], pending_count=0, last=done, preview=None, **stats)
         if good:

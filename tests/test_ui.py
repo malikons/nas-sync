@@ -38,7 +38,6 @@ async def click(pilot, sel):
     b = pilot.app.screen.query_one(sel, Button); b.scroll_visible(animate=False); b.press(); await pilot.pause(0.1)
 
 
-@pytest.mark.xfail(strict=True, reason="kept-only exit 1 is accepted again in step 4")
 @pytest.mark.asyncio
 @pytest.mark.parametrize("size", [(110, 36), (80, 24)])
 async def test_everything(home, size):
