@@ -1,0 +1,1026 @@
+"""Sync engine: settings, safety checks, Unison runs, scheduling, trash and backups."""
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import re
+import select
+import shlex
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+from dataclasses import asdict, dataclass, field, fields
+from datetime import datetime
+from pathlib import Path
+
+from . import __version__
+
+APP = "nas-sync"
+MARKER = ".nas-sync-id"
+TRASH = ".nas-sync-trash"
+QUESTION_WAIT = 20   # seconds of silence after an unfamiliar question
+NETWORK_FS = {"nfs", "nfs4", "cifs", "smb3", "smbfs", "fuse.sshfs", "fuse.rclone", "9p", "ceph"}
+DEFAULT_IGNORE = [".DS_Store", "Thumbs.db", "#recycle", "@eaDir", ".~lock.*", ".Trash-*"]
+CONFLICT_RE = re.compile(r" ?\(conflict_on_[^)]*\)")
+
+
+class SyncError(Exception):
+    """A problem the person can act on; the message is shown as it is."""
+
+
+# ---------------------------------------------------------------- locations
+def config_dir() -> Path:
+    return Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / APP
+
+
+def data_dir() -> Path:
+    return Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share") / APP
+
+
+def units_dir() -> Path:
+    return Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "systemd/user"
+
+
+def install_path() -> Path:
+    return Path.home() / ".local/bin" / APP
+
+
+def write_atomic(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".tmp-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", errors="surrogateescape") as f:
+            f.write(text)
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
+# ---------------------------------------------------------------- settings
+@dataclass
+class Pair:
+    id: str
+    name: str
+    local: str
+    remote: str
+    share_id: str = ""
+    interval: int = 10
+    paused: bool = False
+    protect: bool = True        # local deletions stay on this machine
+    max_delete: int = 20        # ask before removing more local files than this
+    versions: int = 5           # old versions kept on this machine (0 = none)
+    notify: bool = True
+    ignore: list = field(default_factory=lambda: list(DEFAULT_IGNORE))
+
+    @property
+    def dir(self) -> Path:
+        return data_dir() / "folders" / self.id
+
+    @property
+    def backups(self) -> Path:
+        return self.dir / "backups"
+
+    @property
+    def log(self) -> Path:
+        return self.dir / "sync.log"
+
+
+def load_pairs() -> list[Pair]:
+    path = config_dir() / "config.json"
+    if not path.exists():
+        return []
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        known = {f.name for f in fields(Pair)}
+        return [Pair(**{k: v for k, v in p.items() if k in known}) for p in raw["folders"]]
+    except (ValueError, KeyError, TypeError) as e:
+        raise SyncError(f"The settings file {path} can't be read ({e}). Fix or move it, then start again.")
+
+
+def save_pairs(pairs: list[Pair]) -> None:
+    write_atomic(config_dir() / "config.json",
+                 json.dumps({"version": 1, "folders": [asdict(p) for p in pairs]}, indent=2) + "\n")
+
+
+def find_pair(key: str) -> Pair:
+    for p in load_pairs():
+        if key in (p.id, p.name):
+            return p
+    raise SyncError(f"There is no synced folder called {key!r}.")
+
+
+def new_id(name: str, taken: set[str]) -> str:
+    base = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")[:30] or "folder"
+    out, n = base, 2
+    while out in taken:
+        out, n = f"{base}-{n}", n + 1
+    return out
+
+
+def clean_path(text: str) -> str:
+    text = text.strip()
+    if not text:
+        return ""
+    return os.path.abspath(os.path.expanduser(text))
+
+
+def check_folders(local: str, remote: str, others: list[Pair]) -> None:
+    """Raise SyncError when the two folders can't be paired safely."""
+    if not local or not remote:
+        raise SyncError("Fill in both folders.")
+    for p in (local, remote):
+        if "\n" in p:
+            raise SyncError("Folder names can't contain line breaks.")
+    lo, re_ = os.path.realpath(local), os.path.realpath(remote)
+    if lo in ("/", os.path.realpath(Path.home())):
+        raise SyncError("Choose a folder inside your home folder, not the whole of it.")
+
+    def inside(a: str, b: str) -> bool:
+        return a == b or a.startswith(b.rstrip("/") + "/")
+
+    if inside(lo, re_) or inside(re_, lo):
+        raise SyncError("One of these folders is inside the other. Choose two separate folders.")
+    for o in others:
+        ol = os.path.realpath(o.local)
+        if inside(lo, ol) or inside(ol, lo):
+            raise SyncError(f"The local folder overlaps with “{o.name}”, which already syncs {o.local}.")
+        orr = os.path.realpath(o.remote)
+        if inside(re_, orr) or inside(orr, re_):
+            raise SyncError(f"The NAS folder overlaps with “{o.name}”, which already syncs {o.remote}.")
+
+
+# ---------------------------------------------------------------- mounts
+def unescape_mount(s: str) -> str:
+    return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), s)
+
+
+def network_mounts(table: str = "/proc/self/mounts") -> list[tuple[str, str, str]]:
+    """(mount point, source, type) of each network mount, automounts included."""
+    out: dict[str, tuple[str, str, str]] = {}
+    try:
+        lines = Path(table).read_text().splitlines()
+    except OSError:
+        lines = []
+    for line in lines:
+        parts = line.split()
+        if len(parts) >= 3 and parts[2] in NETWORK_FS:
+            mp = unescape_mount(parts[1])
+            out[mp] = (mp, unescape_mount(parts[0]), parts[2])
+    # Automounts that are idle show up only in fstab
+    try:
+        for line in Path("/etc/fstab").read_text().splitlines():
+            parts = line.split()
+            if len(parts) >= 4 and not line.lstrip().startswith("#") and parts[2] in NETWORK_FS:
+                mp = unescape_mount(parts[1])
+                out.setdefault(mp, (mp, unescape_mount(parts[0]), parts[2]))
+    except OSError:
+        pass
+    return sorted(out.values())
+
+
+def is_network_path(path: str) -> bool:
+    best = ("", "")
+    try:
+        for line in Path("/proc/self/mounts").read_text().splitlines():
+            parts = line.split()
+            mp = unescape_mount(parts[1])
+            if (path == mp or path.startswith(mp.rstrip("/") + "/")) and len(mp) >= len(best[0]):
+                best = (mp, parts[2])
+    except (OSError, IndexError):
+        return False
+    return best[1] in NETWORK_FS or best[1] == "autofs"
+
+
+def probe(path: str, timeout: float = 25) -> bool:
+    """True if the path answers in time. A dead NFS mount would otherwise hang us."""
+    p = subprocess.Popen(["ls", "-d", "--", path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        return p.wait(timeout) == 0
+    except subprocess.TimeoutExpired:
+        p.kill()
+        return False
+
+
+HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.\-:]*$")
+
+
+def list_exports(server: str) -> list[str]:
+    if not HOST_RE.match(server):
+        raise SyncError("Enter the NAS address as a name or an IP address, such as 192.168.1.20.")
+    if not shutil.which("showmount"):
+        raise SyncError("The showmount tool is missing. Install the NFS tools: " + install_hint("nfs"))
+    try:
+        r = subprocess.run(["showmount", "-e", "--no-headers", server], capture_output=True, text=True, timeout=20)
+    except subprocess.TimeoutExpired:
+        raise SyncError(f"{server} didn't answer within 20 seconds. Check the address and your VPN or Tailscale connection.")
+    if r.returncode:
+        raise SyncError(f"Couldn't list the shares on {server}: {r.stderr.strip() or 'no answer'}")
+    return [m.group(1) for m in (re.match(r"^(/.*?)\s+\S+$", x.rstrip()) for x in r.stdout.splitlines()) if m]
+
+
+def mount_script(server: str, export: str, mountpoint: str, fstab: str = "/etc/fstab") -> str:
+    """The commands that mount an NFS share now and after every restart."""
+    if not HOST_RE.match(server):
+        raise SyncError("Enter the NAS address as a name or an IP address, such as 192.168.1.20.")
+    for label, p in (("share", export), ("mount folder", mountpoint)):
+        if not re.match(r"^/[^\s\\#'\"`$][^\\\n\t'\"`$]*$", p):
+            raise SyncError(f"The {label} must be a full path starting with / and without quotes or special characters.")
+    host = f"[{server}]" if ":" in server else server
+    esc = lambda s: s.replace(" ", "\\040")
+    line = (f"{esc(host + ':' + export)}  {esc(mountpoint)}  nfs  vers=3,proto=tcp,nconnect=8,rsize=1048576,"
+            f"wsize=1048576,noatime,_netdev,x-systemd.automount,nofail  0  0")
+    q = shlex.quote
+    return f"""set -e
+mkdir -p {q(mountpoint)}
+if awk -v m={q(esc(mountpoint).replace(chr(92), chr(92) * 2))} '$1 !~ /^#/ && $2 == m {{f=1}} END {{exit !f}}' {q(fstab)}; then
+  echo "{fstab} already has an entry for this folder, so it was left as it is."
+else
+  cp {q(fstab)} {q(fstab + '.nas-sync.bak')}
+  printf '\\n# Added by nas-sync\\n%s\\n' {q(line)} >> {q(fstab)}
+fi
+systemctl daemon-reload
+mount {q(mountpoint)}
+"""
+
+
+# ---------------------------------------------------------------- system
+def install_hint(what: str = "unison") -> str:
+    pk = {"unison": ("unison", "unison", "unison"), "nfs": ("nfs-utils", "nfs-utils", "nfs-common")}[what]
+    if shutil.which("dnf"):
+        return f"sudo dnf install {pk[0]}"
+    if shutil.which("pacman"):
+        return f"sudo pacman -S {pk[1]}"
+    if shutil.which("apt"):
+        return f"sudo apt install {pk[2]}"
+    return f"install the “{pk[0]}” package"
+
+
+def unison_version() -> str | None:
+    exe = shutil.which("unison")
+    if not exe:
+        return None
+    try:
+        out = subprocess.run([exe, "-version"], capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    m = re.search(r"version (\d+\.\d+(?:\.\d+)?)", out)
+    return m.group(1) if m else None
+
+
+def version_ok(v: str | None) -> bool:
+    return bool(v) and tuple(int(x) for x in v.split(".")[:2]) >= (2, 52)
+
+
+def systemctl(*args: str, timeout: float = 20) -> subprocess.CompletedProcess:
+    try:
+        return subprocess.run(["systemctl", "--user", *args], capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return subprocess.CompletedProcess(args, 1, "", str(e))
+
+
+def scheduler_ok() -> bool:
+    return systemctl("show-environment").returncode == 0
+
+
+def lingering() -> bool:
+    return Path("/var/lib/systemd/linger", os.environ.get("USER") or Path.home().name).exists()
+
+
+def self_command() -> list[str]:
+    """How a timer or a background run starts this app."""
+    if install_path().exists():
+        return [str(install_path())]
+    arch = running_archive()
+    return [sys.executable, str(arch)] if arch else [sys.executable, "-m", "nassync"]
+
+
+def running_archive() -> Path | None:
+    p = Path(__file__).resolve().parents[1]
+    return p if p.is_file() else None
+
+
+def install_self() -> str:
+    """Copy the single-file app to ~/.local/bin. Returns where it is."""
+    src, dst = running_archive(), install_path()
+    if src and src != dst.resolve():
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dst.with_name(dst.name + ".new")
+        shutil.copyfile(src, tmp)
+        tmp.chmod(0o755)
+        os.replace(tmp, dst)
+    return str(dst)
+
+
+def _sd_quote(s: str) -> str:
+    return '"' + s.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%").replace("$", "$$") + '"'
+
+
+def unit(pair: Pair) -> str:
+    return f"{APP}-{pair.id}"
+
+
+def apply_schedule(pair: Pair) -> str | None:
+    """Create or update the timer. Returns a warning, or None if all is well."""
+    d = units_dir()
+    cmd = " ".join(_sd_quote(c) for c in [*self_command(), "run", pair.id])
+    name = pair.name.replace("%", "%%").replace("\n", " ")
+    write_atomic(d / f"{unit(pair)}.service",
+                 f"[Unit]\nDescription=NAS sync: {name}\n\n[Service]\nType=oneshot\nExecStart={cmd}\n"
+                 f"TimeoutStartSec=12h\nNice=10\n# 1 = needs attention; the app shows why\nSuccessExitStatus=1\n")
+    write_atomic(d / f"{unit(pair)}.timer",
+                 f"[Unit]\nDescription=NAS sync timer: {name}\n\n[Timer]\nOnActiveSec=1min\nOnStartupSec=2min\n"
+                 f"OnUnitInactiveSec={pair.interval}min\nRandomizedDelaySec=20\n\n[Install]\nWantedBy=timers.target\n")
+    if not scheduler_ok():
+        return "This system has no systemd user session, so folders sync only when you press “Sync now”."
+    systemctl("daemon-reload")
+    if pair.paused:
+        systemctl("disable", "--now", f"{unit(pair)}.timer")
+        return None
+    systemctl("enable", f"{unit(pair)}.timer")
+    r = systemctl("restart", f"{unit(pair)}.timer")
+    return None if r.returncode == 0 else f"The timer didn't start: {r.stderr.strip()}"
+
+
+def remove_schedule(pair: Pair) -> None:
+    systemctl("disable", "--now", f"{unit(pair)}.timer")
+    for ext in ("service", "timer"):
+        (units_dir() / f"{unit(pair)}.{ext}").unlink(missing_ok=True)
+    systemctl("daemon-reload")
+
+
+def old_script_present() -> bool:
+    return (units_dir() / "nas-sync.timer").exists()
+
+
+def retire_old_script() -> None:
+    systemctl("disable", "--now", "nas-sync.timer")
+    for ext in ("service", "timer"):
+        p = units_dir() / f"nas-sync.{ext}"
+        if p.exists():
+            p.rename(p.with_name(p.name + ".old"))
+    systemctl("daemon-reload")
+
+
+def notify(title: str, body: str) -> None:
+    if shutil.which("notify-send"):
+        try:
+            subprocess.run(["notify-send", "-a", "NAS Sync", title, body], timeout=5,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+
+# ---------------------------------------------------------------- pairing
+def read_marker(folder: str) -> str | None:
+    try:
+        return json.loads(Path(folder, MARKER).read_text()).get("share")
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def _write_marker(folder: str, share: str) -> None:
+    Path(folder, MARKER).write_text(json.dumps({
+        "share": share, "note": "Used by nas-sync to recognise this folder. Please keep it."}) + "\n")
+
+
+def connect(pair: Pair) -> Pair:
+    """Create both folders if needed and mark them as belonging together."""
+    try:
+        Path(pair.local).mkdir(parents=True, exist_ok=True)
+        Path(pair.remote).mkdir(parents=True, exist_ok=True)
+        share = read_marker(pair.remote)
+        if not share:
+            share = uuid.uuid4().hex
+            _write_marker(pair.remote, share)
+        _write_marker(pair.local, share)
+    except OSError as e:
+        raise SyncError(f"Can't write to {e.filename or 'the folder'}: {e.strerror}. "
+                        "Check that the NAS is mounted and that you may write there.")
+    pair.share_id = share
+    return pair
+
+
+def reset(pair: Pair) -> None:
+    """Forget the sync history, so the next sync only adds and never deletes."""
+    if is_running(pair):
+        raise SyncError("A sync is running. Stop it first.")
+    shutil.rmtree(pair.dir / "unison", ignore_errors=True)
+    try:
+        Path(pair.local, MARKER).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def walk_files(root: str, skip: tuple = (TRASH,)) -> dict[str, tuple[int, int]]:
+    out = {}
+    for base, dirs, files in os.walk(root):
+        dirs[:] = [d for d in dirs if d not in skip]
+        for f in files:
+            if f == MARKER:
+                continue
+            p = os.path.join(base, f)
+            try:
+                st = os.lstat(p)
+            except OSError:
+                continue
+            out[os.path.relpath(p, root)] = (st.st_size, int(st.st_mtime))
+    return out
+
+
+def compare(local: str, remote: str, ignore: list[str]) -> dict:
+    """What a first sync would move. Compares size and date only."""
+    import fnmatch
+
+    def keep(p: str) -> bool:
+        return not any(fnmatch.fnmatchcase(part, pat) for part in p.split("/") for pat in ignore)
+
+    a = {k: v for k, v in walk_files(local).items() if keep(k)} if os.path.isdir(local) else {}
+    b = {k: v for k, v in walk_files(remote).items() if keep(k)} if os.path.isdir(remote) else {}
+    up, down = a.keys() - b.keys(), b.keys() - a.keys()
+    differ = [k for k in a.keys() & b.keys() if a[k][0] != b[k][0] or abs(a[k][1] - b[k][1]) > 2]
+    return {"up": len(up), "up_bytes": sum(a[k][0] for k in up), "down": len(down),
+            "down_bytes": sum(b[k][0] for k in down), "differ": len(differ),
+            "same": len(a.keys() & b.keys()) - len(differ)}
+
+
+# ---------------------------------------------------------------- state
+def read_state(pair: Pair) -> dict:
+    try:
+        return json.loads((pair.dir / "state.json").read_text(encoding="utf-8", errors="surrogateescape"))
+    except (OSError, ValueError):
+        return {}
+
+
+def write_state(pair: Pair, **changes) -> dict:
+    st = read_state(pair)
+    st.update(changes)
+    write_atomic(pair.dir / "state.json", json.dumps(st))
+    return st
+
+
+def is_running(pair: Pair) -> bool:
+    path = pair.dir / "lock"
+    if not path.exists():
+        return False
+    with open(path) as f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return False
+        except OSError:
+            return True
+
+
+def read_history(pair: Pair, limit: int = 200) -> list[dict]:
+    try:
+        lines = (pair.dir / "history.jsonl").read_text(encoding="utf-8", errors="surrogateescape").splitlines()
+    except OSError:
+        return []
+    out = []
+    for line in reversed(lines[-limit:]):
+        try:
+            out.append(json.loads(line))
+        except ValueError:
+            pass
+    return out
+
+
+def _add_history(pair: Pair, entry: dict) -> None:
+    path = pair.dir / "history.jsonl"
+    lines = []
+    if path.exists():
+        lines = path.read_text(encoding="utf-8", errors="surrogateescape").splitlines()[-499:]
+    write_atomic(path, "\n".join([*lines, json.dumps(entry)]) + "\n")
+
+
+def _log(pair: Pair, text: str) -> None:
+    pair.dir.mkdir(parents=True, exist_ok=True)
+    if pair.log.exists() and pair.log.stat().st_size > 2_000_000:
+        os.replace(pair.log, pair.log.with_suffix(".log.1"))
+    with open(pair.log, "a", encoding="utf-8", errors="surrogateescape") as f:
+        f.write(text)
+
+
+# ---------------------------------------------------------------- Unison
+def write_profile(pair: Pair) -> Path:
+    home = pair.dir / "unison"
+    lines = [f"root = {pair.local}", f"root = {pair.remote}", "auto = true", "prefer = newer",
+             "copyonconflict = true", "confirmbigdel = false", f"mountpoint = {MARKER}",
+             "times = true", "perms = 0", "dontchmod = true", "ignorelocks = false",
+             f"ignore = Path {MARKER}", f"ignore = Path {TRASH}",
+             f"ignore = Name .{APP}-part-*", f"ignore = Name .{APP}-test-*"]
+    if pair.protect:
+        lines.append(f"nodeletion = {pair.remote}")
+    if pair.versions:
+        lines += ["backup = Name *", "backuploc = central", f"backupdir = {pair.backups}",
+                  f"maxbackups = {pair.versions}"]
+    for pat in pair.ignore:
+        pat = pat.strip()
+        if pat:
+            lines.append("ignore = Name " + re.sub(r"([{},\[\]])", r"\\\1", pat))
+    write_atomic(home / "sync.prf", "\n".join(lines) + "\n")
+    return home
+
+
+ACTIONS = ("<=?=>", "<-?->", "<-M->", "====>", "<====", "---->", "<----")
+ACTION_RE = re.compile("|".join(re.escape(a) for a in ACTIONS))
+
+
+def parse_plan(text: str) -> list[dict]:
+    """Read the change list that Unison prints before it changes anything."""
+    items: dict[str, dict] = {}
+    for line in text.split("\n"):
+        line = re.sub(r"^.*?\[\] (?=\s*\S*.*(?:<|-|=))", "", line) if line.count("[] ") and not line.endswith("[] ") else line
+        m = ACTION_RE.search(line)
+        if not m or m.start() > 14:
+            continue
+        rest = line[m.end():]
+        if len(rest) < 13:
+            continue
+        path = re.sub(r"  (\[\] ?)?$", "", rest[12:])
+        if path:
+            items[path] = {"path": path, "action": m.group(), "local": line[:m.start()].strip(),
+                           "remote": rest[1:9].strip()}
+    return list(items.values())
+
+
+def sort_plan(items: list[dict]) -> dict:
+    out = {"up": [], "down": [], "del_local": [], "del_remote": [], "kept": [], "conflicts": [], "stuck": []}
+    for it in items:
+        a, path = it["action"], it["path"]
+        if a in ("====>", "<===="):
+            if it["local"] and it["remote"]:
+                out["conflicts"].append(path)
+        if a in ("---->", "====>"):
+            out["del_remote" if it["local"] == "deleted" else "up"].append(path)
+        elif a in ("<----", "<===="):
+            out["del_local" if it["remote"] == "deleted" else "down"].append(path)
+        elif it["local"] == "deleted" and not it["remote"]:
+            out["kept"].append(path)
+        else:
+            out["stuck"].append(path)
+    return out
+
+
+def count_files(root: str, paths: list[str]) -> int:
+    n = 0
+    for rel in paths:
+        p = os.path.join(root, rel)
+        if os.path.isdir(p) and not os.path.islink(p):
+            n += sum(len(f) for _, _, f in os.walk(p))
+        elif os.path.lexists(p):
+            n += 1
+    return n
+
+
+class _Stopped(Exception):
+    pass
+
+
+def run(pair: Pair, approve: int = 0, preview: bool = False, full: bool = False, manual: bool = False) -> dict:
+    """One sync. Never raises for expected problems: the outcome is in the returned state."""
+    pair.dir.mkdir(parents=True, exist_ok=True)
+    lock = open(pair.dir / "lock", "a")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return {**read_state(pair), "busy": True}
+
+    before = read_state(pair)
+    started = time.time()
+    child: list[subprocess.Popen] = []
+    buf = ""
+
+    def on_term(*_):
+        raise _Stopped
+
+    old = signal.signal(signal.SIGTERM, on_term)
+    write_state(pair, phase="Checking the NAS", progress=None, pid=os.getpid(), started=started)
+
+    def finish(status: str, message: str = "", **extra) -> dict:
+        st = write_state(pair, status=status, message=message, phase=None, progress=None, pid=None,
+                         finished=time.time(), **extra)
+        if status not in ("offline", "preview", "stopped"):
+            if status != before.get("status") and pair.notify and not manual and status in ("error", "approval"):
+                notify(f"{pair.name}: needs your attention", message)
+        return st
+
+    try:
+        if not version_ok(unison_version()):
+            return finish("error", "Unison 2.52 or newer is missing. Install it with: " + install_hint())
+        if not os.path.isdir(pair.local) or read_marker(pair.local) != pair.share_id:
+            return finish("error", f"The local folder {pair.local} is missing or was replaced. Nothing was changed. "
+                                   "Restore it, or reconnect it under Settings.")
+        if not probe(os.path.join(pair.remote, MARKER)):
+            return finish("offline", "The NAS folder can't be reached. Nothing was changed; the next sync tries again.")
+        if read_marker(pair.remote) != pair.share_id:
+            return finish("error", f"{pair.remote} is not the folder this was set up with. Nothing was changed.")
+
+        home = write_profile(pair)
+        for lk in home.glob("lk*"):   # left by a crash; our own lock proves no other run is active
+            lk.unlink(missing_ok=True)
+        env = {**os.environ, "UNISON": str(home), "NO_COLOR": "1",
+               # Unison files its history under the host name; pin it so that renaming the computer loses nothing
+               "UNISONLOCALHOSTNAME": "nas-sync"}
+        env.setdefault("LC_ALL", "C.UTF-8")
+        cmd = ["unison", "sync", "-ui", "text", "-dumbtty", "-color", "false", "-contactquietly"]
+        if full:
+            cmd += ["-fastcheck", "false"]
+        write_state(pair, phase="Looking for changes")
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                env=env, cwd=str(home), start_new_session=True)
+        child.append(proc)
+
+
+        def read_until_prompt() -> bool:
+            """True at a question, False when Unison has ended."""
+            nonlocal buf
+            while True:
+                # Text that ends like a question, followed by silence, is one we don't know: stop, don't wait forever
+                odd = re.search(r"([^\n]*\[[^\[\]\n]*\] ?)$", buf[-400:])
+                if odd and not select.select([proc.stdout], [], [], QUESTION_WAIT)[0]:
+                    raise SyncError(f"Unison asked something this app doesn't know: “{odd.group(1).strip()}”. "
+                                    "Nothing was changed.")
+                chunk = os.read(proc.stdout.fileno(), 65536)
+                if not chunk:
+                    return False
+                buf += chunk.decode("utf-8", "surrogateescape")
+                # First run only. The key hint differs between versions: [<spc>], [<ret>]
+                if re.search(r"Press return to continue\.?\s*\[[^\]\n]*\] ?$", buf[-200:]):
+                    say("\n")
+                    buf += "\n"
+                elif buf.endswith("[] "):
+                    return True
+
+        def say(text: str) -> None:
+            proc.stdin.write(text.encode())
+            proc.stdin.flush()
+
+        plan: list[dict] = []
+        asked = read_until_prompt()
+        if asked:
+            if "Proceed with propagating updates?" not in buf[-80:]:
+                say("L\n")
+                asked = read_until_prompt()
+            plan = parse_plan(buf)
+        sets = sort_plan(plan)
+
+        stats = {"kept": sets["kept"], "stuck": sets["stuck"]}
+        if asked:
+            n_del = count_files(pair.local, sets["del_local"]) + count_files(pair.remote, sets["del_remote"])
+            if preview:
+                say("q\n")
+                proc.wait(30)
+                return finish(before.get("status") or "never", before.get("message", ""),
+                              preview={**{k: v[:500] for k, v in sets.items()}, "n_delete": n_del, "time": time.time()},
+                              **stats)
+            total = len(walk_files(pair.local)) if n_del else 0
+            risky = n_del > pair.max_delete or (n_del >= 5 and n_del * 2 >= total)
+            if risky and n_del > approve:
+                say("q\n")
+                proc.wait(30)
+                _log(pair, f"\n=== {datetime.now():%Y-%m-%d %H:%M:%S} stopped: {n_del} deletions need approval\n")
+                where = ("deleted on the NAS and would be removed from this machine too" if not sets["del_remote"]
+                         else "deleted on one side and would be removed from the other too")
+                return finish("approval", f"{n_del} files were {where}. Nothing was changed. Review and approve first.",
+                              pending=(sets["del_local"] + sets["del_remote"])[:500], pending_count=n_del, **stats)
+            say("y\n" if "Proceed with propagating updates?" in buf[-80:] else "g\n")
+            write_state(pair, phase="Copying changes")
+            shown = 0.0
+            while True:
+                chunk = os.read(proc.stdout.fileno(), 65536)
+                if not chunk:
+                    break
+                buf += chunk.decode("utf-8", "surrogateescape")
+                if buf.endswith("[] "):       # an unexpected question: never guess, stop
+                    say("q\n")
+                m = re.findall(r"(\d+)%\s+(\d+)/(\d+)", buf[-2000:])
+                if m and time.time() - shown > 1:
+                    shown = time.time()
+                    write_state(pair, progress=[int(x) for x in m[-1]])
+        elif preview and proc.wait() in (0, 1):
+            return finish(before.get("status") or "never", before.get("message", ""),
+                          preview={**sets, "n_delete": 0, "time": time.time()}, **stats)
+        rc = proc.wait()
+
+        tidy = re.sub(r"(?:Starting\.\.\.)?\s*\d*%?\s*(?:\d+/\d+)?\s*\([^)]*B of [^)]*\)\s+\S+ ETA\s*", "", buf)
+        tidy = re.sub(r"\r", "\n", re.sub(r"[ \t]{8,}\n", "\n", tidy))
+        _log(pair, f"\n=== {datetime.now():%Y-%m-%d %H:%M:%S} exit {rc}\n{tidy.strip()}\n")
+
+        failed = re.findall(r"^\s*failed: (.*)$", buf, re.M)
+        fatal = re.search(r"Fatal error:? ?(.*(?:\n(?!\s*$).*){0,3})", buf)
+        if rc >= 3 or (rc and fatal):
+            why = " ".join(fatal.group(1).split()) if fatal else f"Unison stopped with code {rc}."
+            return finish("error", why, **stats)
+        done = {k: len(sets[k]) for k in ("up", "down", "del_local", "del_remote", "conflicts")}
+        if plan and (any(done.values()) or failed):
+            _add_history(pair, {"time": started, "seconds": round(time.time() - started, 1), **done,
+                                "failed": failed[:100], "items": {k: sets[k][:200] for k in done}})
+        extra = dict(failed=failed, last_ok=time.time() if not failed else before.get("last_ok"),
+                     pending=[], pending_count=0, last=done, preview=None, **stats)
+        if failed:
+            return finish("error", f"{len(failed)} item(s) couldn't be synced. They're tried again next time; "
+                                   "see the log for the reasons.", **extra)
+        return finish("ok", "", **extra)
+    except _Stopped:
+        return finish("stopped", "You stopped this sync. The next one carries on.")
+    except SyncError as e:
+        _log(pair, f"\n=== {datetime.now():%Y-%m-%d %H:%M:%S} {e}\n{buf[-3000:]}\n")
+        return finish("error", str(e))
+    except (OSError, subprocess.SubprocessError) as e:
+        return finish("error", f"The sync stopped: {e}")
+    finally:
+        signal.signal(signal.SIGTERM, old)
+        for p in child:
+            if p.poll() is None:
+                try:
+                    os.killpg(p.pid, signal.SIGTERM)
+                    p.wait(10)
+                except (OSError, subprocess.TimeoutExpired):
+                    p.kill()
+        lock.close()
+
+
+def start_run(pair: Pair, *flags: str) -> None:
+    """Start a sync that carries on if the window is closed."""
+    env = {**os.environ}
+    if not install_path().exists() and not running_archive():
+        env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
+    subprocess.Popen([*self_command(), "run", pair.id, "--manual", *flags], stdin=subprocess.DEVNULL,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True, env=env)
+
+
+def stop_run(pair: Pair) -> None:
+    pid = read_state(pair).get("pid")
+    if pid and is_running(pair):
+        try:
+            os.kill(int(pid), signal.SIGTERM)
+        except OSError:
+            pass
+
+
+# ---------------------------------------------------------------- files on the NAS
+def _safe(root: str, rel: str) -> Path:
+    p = Path(root, rel)
+    if rel in ("", ".") or os.path.isabs(rel) or ".." in Path(rel).parts:
+        raise SyncError("That path isn't inside the synced folder.")
+    return p
+
+
+def need_nas(pair: Pair) -> None:
+    if not probe(os.path.join(pair.remote, MARKER)):
+        raise SyncError("The NAS folder can't be reached right now.")
+
+
+def list_dir(pair: Pair, rel: str) -> list[dict]:
+    need_nas(pair)
+    base = _safe(pair.remote, rel) if rel else Path(pair.remote)
+    out = []
+    with os.scandir(base) as it:
+        for e in it:
+            if not rel and e.name in (MARKER, TRASH):
+                continue
+            st = e.stat(follow_symlinks=False)
+            r = os.path.join(rel, e.name) if rel else e.name
+            out.append({"name": e.name, "path": r, "dir": e.is_dir(follow_symlinks=False), "size": st.st_size,
+                        "mtime": st.st_mtime, "here": os.path.lexists(os.path.join(pair.local, r))})
+    return sorted(out, key=lambda x: (not x["dir"], x["name"].lower()))
+
+
+def delete_everywhere(pair: Pair, rels: list[str]) -> int:
+    """Move items to the NAS trash. The next sync removes them from every machine."""
+    need_nas(pair)
+    stamp = f"{datetime.now():%Y-%m-%d_%H%M%S}_{re.sub(r'[^A-Za-z0-9-]', '', socket.gethostname()) or 'machine'}"
+    n = 0
+    for rel in rels:
+        src = _safe(pair.remote, rel)
+        if not os.path.lexists(src):
+            continue
+        dst = Path(pair.remote, TRASH, stamp, rel)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        os.rename(src, dst)
+        n += 1
+    return n
+
+
+def rename_everywhere(pair: Pair, rel: str, new_name: str) -> str:
+    need_nas(pair)
+    new_name = new_name.strip()
+    if not new_name or "/" in new_name or new_name in (".", "..", MARKER, TRASH):
+        raise SyncError("Enter a plain name, without slashes.")
+    src = _safe(pair.remote, rel)
+    dst = src.with_name(new_name)
+    if os.path.lexists(dst):
+        raise SyncError(f"“{new_name}” already exists there.")
+    os.rename(src, dst)
+    return os.path.relpath(dst, pair.remote)
+
+
+def _copy(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if src.is_dir() and not src.is_symlink():
+        for item in src.iterdir():
+            _copy(item, dst / item.name)
+        dst.mkdir(exist_ok=True)
+        return
+    if os.path.lexists(dst):
+        return
+    tmp = dst.with_name(f".{APP}-part-{uuid.uuid4().hex[:8]}")
+    try:
+        shutil.copyfile(src, tmp, follow_symlinks=False)
+        if not src.is_symlink():
+            shutil.copystat(src, tmp)
+            os.chmod(tmp, 0o644 | (os.stat(src).st_mode & 0o111))
+        os.replace(tmp, dst)
+    finally:
+        if os.path.lexists(tmp):
+            os.unlink(tmp)
+
+
+def bring_back(pair: Pair, rel: str) -> None:
+    """Copy something that exists only on the NAS back to this machine."""
+    need_nas(pair)
+    src = _safe(pair.remote, rel)
+    if not os.path.lexists(src):
+        raise SyncError("It's no longer on the NAS.")
+    _copy(src, _safe(pair.local, rel))
+
+
+def put_back_on_nas(pair: Pair, rels: list[str]) -> None:
+    """Undo a deletion on the NAS from this machine's copies."""
+    need_nas(pair)
+    for rel in rels:
+        src = _safe(pair.local, rel)
+        if os.path.lexists(src):
+            _copy(src, _safe(pair.remote, rel))
+
+
+def list_trash(pair: Pair) -> list[dict]:
+    need_nas(pair)
+    root = Path(pair.remote, TRASH)
+    out = []
+    if root.is_dir():
+        for batch in sorted(root.iterdir(), reverse=True):
+            if not batch.is_dir():
+                continue
+            when, _, host = batch.name.rpartition("_")
+            for p, (size, _) in sorted(walk_files(str(batch), skip=()).items()):
+                out.append({"batch": batch.name, "path": p, "size": size, "when": when.replace("_", " "), "host": host})
+    return out
+
+
+def _prune(path: Path, stop: Path) -> None:
+    while path != stop and stop in path.parents:
+        try:
+            path.rmdir()
+        except OSError:
+            return
+        path = path.parent
+
+
+def restore_trash(pair: Pair, batch: str, rel: str) -> None:
+    need_nas(pair)
+    root = Path(pair.remote, TRASH)
+    src = _safe(str(_safe(str(root), batch)), rel)
+    dst = _safe(pair.remote, rel)
+    if os.path.lexists(dst):
+        raise SyncError(f"“{rel}” already exists on the NAS, so it wasn't restored.")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    os.rename(src, dst)
+    os.utime(dst, follow_symlinks=False)
+    _prune(src.parent, root)
+
+
+def empty_trash(pair: Pair) -> None:
+    need_nas(pair)
+    root = Path(pair.remote, TRASH)
+    if root.is_dir() and not root.is_symlink():
+        shutil.rmtree(root)
+
+
+def list_backups(pair: Pair) -> list[dict]:
+    """Old versions on this machine, newest first."""
+    out = []
+    if pair.backups.is_dir():
+        for p, (size, mtime) in walk_files(str(pair.backups), skip=()).items():
+            head, name = os.path.split(p)
+            m = re.match(r"^\.bak\.(\d+)\.(.*)$", name)
+            orig = os.path.join(head, m.group(2) if m else name)
+            out.append({"file": p, "path": orig, "size": size, "mtime": mtime,
+                        "exists": os.path.lexists(os.path.join(pair.local, orig))})
+    return sorted(out, key=lambda x: (x["path"].lower(), -x["mtime"]))
+
+
+def restore_backup(pair: Pair, file: str, orig: str) -> str:
+    """Put an old version back. Never overwrites: a file in the way gets a new name beside it."""
+    src = _safe(str(pair.backups), file)
+    dst = _safe(pair.local, orig)
+    if os.path.lexists(dst):
+        base = f"{dst.stem} (restored {datetime.now():%Y-%m-%d %H%M%S})"
+        dst = dst.with_name(base + dst.suffix)
+    _copy(src, dst)
+    os.utime(dst)
+    return os.path.relpath(dst, pair.local)
+
+
+def list_conflicts(pair: Pair) -> list[dict]:
+    out = []
+    for p, (size, mtime) in walk_files(pair.local).items():
+        if CONFLICT_RE.search(os.path.basename(p)):
+            head, name = os.path.split(p)
+            orig = os.path.join(head, CONFLICT_RE.sub("", name))
+            cur = os.path.join(pair.local, orig)
+            st = os.stat(cur) if os.path.isfile(cur) else None
+            out.append({"path": p, "orig": orig, "size": size, "mtime": mtime,
+                        "cur_size": st.st_size if st else None, "cur_mtime": st.st_mtime if st else None})
+    return sorted(out, key=lambda x: x["path"])
+
+
+def settle_conflict(pair: Pair, item: dict, use_copy: bool) -> None:
+    """Keep one of the two versions. The other goes to the NAS trash or the local backups."""
+    need_nas(pair)
+    copy, orig = _safe(pair.local, item["path"]), _safe(pair.local, item["orig"])
+    if use_copy:
+        if orig.exists():
+            kept = pair.backups / f"{item['orig']}"
+            kept = kept.with_name(f".bak.{int(time.time())}.{kept.name}")
+            _copy(orig, kept)
+        tmp = orig.with_name(f".{APP}-part-{uuid.uuid4().hex[:8]}")
+        shutil.copyfile(copy, tmp)
+        os.replace(tmp, orig)
+    if not os.path.lexists(_safe(pair.remote, item["path"])):
+        raise SyncError("This copy hasn't reached the NAS yet. Sync first, then try again.")
+    delete_everywhere(pair, [item["path"]])
+    copy.unlink(missing_ok=True)
+
+
+# ---------------------------------------------------------------- health
+def health(pairs: list[Pair]) -> list[tuple[str, str, str]]:
+    """(ok | warn | bad, title, detail)"""
+    out = []
+    v = unison_version()
+    if version_ok(v):
+        out.append(("ok", "Unison", f"Version {v}"))
+    else:
+        out.append(("bad", "Unison", (f"Version {v} is too old. " if v else "Not installed. ") + install_hint()))
+    if scheduler_ok():
+        out.append(("ok", "Automatic sync", "systemd user timers work"))
+        if lingering():
+            out.append(("ok", "Sync while logged out", "On"))
+        else:
+            out.append(("warn", "Sync while logged out", "Off: folders sync only while you're logged in. "
+                        "To change that: loginctl enable-linger"))
+    else:
+        out.append(("warn", "Automatic sync", "No systemd user session. Folders sync only when you press “Sync now”"))
+    if install_path().exists():
+        out.append(("ok", "App", f"nas-sync {__version__} at {install_path()}"))
+    for p in pairs:
+        t0 = time.time()
+        if read_marker(p.local) != p.share_id:
+            out.append(("bad", f"{p.name}: local folder", f"{p.local} is missing or was replaced"))
+        else:
+            free = shutil.disk_usage(p.local).free
+            out.append(("warn" if free < 2e9 else "ok", f"{p.name}: local folder", f"{p.local}, {size_text(free)} free"))
+        if not probe(os.path.join(p.remote, MARKER)):
+            out.append(("bad", f"{p.name}: NAS folder", f"{p.remote} can't be reached"))
+            continue
+        ms = (time.time() - t0) * 1000
+        if read_marker(p.remote) != p.share_id:
+            out.append(("bad", f"{p.name}: NAS folder", "Not the folder this was set up with"))
+            continue
+        test = Path(p.remote, f".nas-sync-test-{uuid.uuid4().hex[:8]}")
+        try:
+            test.write_text("x")
+            skew = os.stat(test).st_mtime - time.time()
+            test.unlink()
+            free = shutil.disk_usage(p.remote).free
+            out.append(("ok", f"{p.name}: NAS folder", f"Writable, {size_text(free)} free, answered in {ms:.0f} ms"))
+            if abs(skew) > 60:
+                out.append(("warn", f"{p.name}: clock", f"The NAS clock differs by {abs(skew):.0f} seconds. "
+                            "“Newest wins” needs correct clocks on every device"))
+        except OSError as e:
+            out.append(("bad", f"{p.name}: NAS folder", f"You can't write there: {e.strerror}"))
+        if not p.paused and scheduler_ok() and systemctl("is-active", f"{unit(p)}.timer").returncode:
+            out.append(("warn", f"{p.name}: timer", "Not running. Open Settings and save to repair it"))
+    return out
+
+
+def size_text(n: float) -> str:
+    for u in ("B", "KB", "MB", "GB", "TB"):
+        if n < 1000 or u == "TB":
+            return f"{n:.0f} {u}" if u == "B" or n >= 100 else f"{n:.1f} {u}"
+        n /= 1000
+    return ""
+
+
+def uninstall() -> None:
+    """Remove timers and the app. Settings, history and every synced file stay."""
+    for p in load_pairs():
+        remove_schedule(p)
+    install_path().unlink(missing_ok=True)

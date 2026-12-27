@@ -1,0 +1,245 @@
+"""End-to-end tests of the engine with real Unison: one NAS folder, several machines."""
+import os, shutil, sys, time, signal, subprocess
+from pathlib import Path
+import pytest
+sys.path.insert(0, str(Path(__file__).parents[1]))
+from nassync import core as c
+
+
+class World:
+    def __init__(self, tmp, mp):
+        self.tmp, self.mp = tmp, mp
+        self.nas = tmp / "mnt" / "My Share" / "Sync"
+        self.pairs = {}
+
+    def use(self, m):
+        self.mp.setenv("HOME", str(self.tmp / m))
+        self.mp.setenv("XDG_CONFIG_HOME", str(self.tmp / m / ".config"))
+        self.mp.setenv("XDG_DATA_HOME", str(self.tmp / m / ".data"))
+
+    def add(self, m, **kw):
+        self.use(m)
+        p = c.Pair(id="docs", name="Docs", local=str(self.tmp / m / "My Docs"), remote=str(self.nas), notify=False, **kw)
+        self.pairs[m] = c.connect(p)
+        c.save_pairs([p])
+        return Path(p.local)
+
+    def sync(self, *ms, **kw):
+        for m in ms:
+            self.use(m)
+            st = c.run(self.pairs[m], **kw)
+        return st
+
+    def tree(self, root):
+        return sorted(k for k in c.walk_files(str(root)))
+
+
+@pytest.fixture
+def w(tmp_path, monkeypatch):
+    return World(tmp_path, monkeypatch)
+
+
+def put(p, text, dt=0):
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(text)
+    if dt:
+        t = time.time() + dt
+        os.utime(p, (t, t))
+
+
+def three(w):
+    a, b, d = w.add("a"), w.add("b"), w.add("c")
+    put(a / "one.txt", "1", -100); put(a / "sub dir" / "två [x] {y}.txt", "2", -100); put(a / "three.txt", "3", -100)
+    assert w.sync("a", "b", "c")["status"] == "ok"
+    return a, b, d
+
+
+def test_spread_edit_and_odd_names(w):
+    a, b, d = three(w)
+    assert w.tree(a) == w.tree(b) == w.tree(d) == w.tree(w.nas) and len(w.tree(a)) == 3
+    put(d / "one.txt", "edited"); w.sync("c", "a")
+    assert (a / "one.txt").read_text() == "edited"
+    h = c.read_history(w.pairs["a"])
+    assert h[0]["items"]["down"] == ["one.txt"]
+
+
+def test_ignored(w):
+    a, b, _ = three(w)
+    put(a / ".DS_Store", "x"); put(a / "sub dir/Thumbs.db", "x"); put(a / "#recycle/f", "x"); w.sync("a")
+    assert len(w.tree(w.nas)) == 3
+
+
+def test_local_delete_stays_and_bring_back(w):
+    a, b, _ = three(w)
+    (a / "one.txt").unlink(); shutil.rmtree(a / "sub dir")
+    st = w.sync("a"); assert st["status"] == "ok" and sorted(st["kept"]) == ["one.txt", "sub dir"]
+    w.sync("b", "a")
+    assert "one.txt" in w.tree(w.nas) and "one.txt" in w.tree(b) and "one.txt" not in w.tree(a)
+    c.bring_back(w.pairs["a"], "one.txt"); c.bring_back(w.pairs["a"], "sub dir")
+    st = w.sync("a"); assert st["kept"] == [] and w.tree(a) == w.tree(b)
+
+
+def test_delete_everywhere_and_restore(w):
+    a, b, d = three(w)
+    w.use("a"); c.delete_everywhere(w.pairs["a"], ["one.txt", "sub dir"])
+    w.sync("a", "b", "c")
+    assert w.tree(a) == w.tree(b) == w.tree(d) == ["three.txt"]
+    t = c.list_trash(w.pairs["b"]); assert len(t) == 2
+    for x in t: c.restore_trash(w.pairs["b"], x["batch"], x["path"])
+    w.sync("a", "b", "c"); assert len(w.tree(a)) == len(w.tree(d)) == 3
+    assert c.list_trash(w.pairs["b"]) == []
+
+
+def test_rename(w):
+    a, b, _ = three(w); w.use("a")
+    c.rename_everywhere(w.pairs["a"], "one.txt", "uno.txt"); w.sync("a", "b")
+    assert "uno.txt" in w.tree(b) and "one.txt" not in w.tree(b)
+    with pytest.raises(c.SyncError): c.rename_everywhere(w.pairs["a"], "uno.txt", "three.txt")
+    with pytest.raises(c.SyncError): c.rename_everywhere(w.pairs["a"], "uno.txt", "../x")
+
+
+@pytest.mark.parametrize("use_copy", [True, False])
+def test_conflict(w, use_copy):
+    a, b, d = three(w)
+    put(a / "one.txt", "from a", -20); put(b / "one.txt", "from bb", -5)
+    w.sync("a", "b", "a", "b")
+    assert (a / "one.txt").read_text() == "from bb"
+    con = c.list_conflicts(w.pairs["a"]); assert len(con) == 1 and con[0]["orig"] == "one.txt"
+    assert (a / con[0]["path"]).read_text() == "from a"
+    w.use("a"); c.settle_conflict(w.pairs["a"], con[0], use_copy)
+    w.sync("a", "b", "c", "a")
+    want = "from a" if use_copy else "from bb"
+    for m in (a, b, d): assert (m / "one.txt").read_text() == want and len(w.tree(m)) == 3
+
+
+def test_offline_wiped_and_wrong_folder(w):
+    a, b, _ = three(w)
+    w.nas.rename(w.nas.with_name("gone"))
+    assert w.sync("a")["status"] == "offline" and len(w.tree(a)) == 3
+    w.nas.mkdir(); assert w.sync("a")["status"] == "offline"
+    c._write_marker(str(w.nas), "other"); assert w.sync("a")["status"] == "error" and len(w.tree(a)) == 3
+
+
+def test_big_delete_needs_approval(w):
+    a, b, _ = three(w)
+    for i in range(30): put(a / f"m/{i}.txt", str(i), -50)
+    w.sync("a", "b"); shutil.rmtree(w.nas / "m")
+    st = w.sync("b"); assert st["status"] == "approval" and st["pending_count"] == 30 and len(w.tree(b)) == 33
+    assert w.sync("b", approve=10)["status"] == "approval"
+    st = w.sync("b", approve=30); assert st["status"] == "ok" and len(w.tree(b)) == 3 and not st["pending"]
+    back = c.list_backups(w.pairs["b"]); assert sum(x["path"].startswith("m/") for x in back) == 30
+    c.restore_backup(w.pairs["b"], back[0]["file"], back[0]["path"]); w.sync("b", "a")
+    assert back[0]["path"] in w.tree(w.nas)
+
+
+def test_wiped_small_share(w):
+    a, b, _ = three(w)
+    for i in range(4): put(a / f"{i}.txt", "x", -50)
+    w.sync("a", "b")
+    for p in w.tree(w.nas): (w.nas / p).unlink()
+    assert w.sync("b")["status"] == "approval" and len(w.tree(b)) == 7
+
+
+def test_kept_items_plus_changes_together(w):
+    a, b, _ = three(w)
+    (a / "one.txt").unlink(); put(a / "new.txt", "n"); put(b / "bnew.txt", "n"); w.sync("b")
+    st = w.sync("a"); assert st["status"] == "ok" and st["last"]["up"] == 1 and st["last"]["down"] == 1
+    assert "bnew.txt" in w.tree(a) and "new.txt" in w.tree(w.nas) and st["kept"] == ["one.txt"]
+
+
+def test_preview_changes_nothing(w):
+    a, b, _ = three(w); put(a / "new.txt", "n")
+    st = w.sync("a", preview=True); assert st["preview"]["up"] == ["new.txt"] and "new.txt" not in w.tree(w.nas)
+    (a / "new.txt").unlink(); (a / "one.txt").unlink(); put(a / "z.txt", "n")
+    st = w.sync("a", preview=True); assert st["preview"]["up"] == ["z.txt"] and st["preview"]["kept"] == ["one.txt"]
+
+
+def test_mirror_mode_and_its_guard(w):
+    a = w.add("a", protect=False); b = w.add("b", protect=False)
+    for i in range(9): put(a / f"{i}.txt", "x", -50)
+    w.sync("a", "b"); (a / "1.txt").unlink(); w.sync("a", "b"); assert "1.txt" not in w.tree(b)
+    for i in range(2, 9): (a / f"{i}.txt").unlink()
+    assert w.sync("a")["status"] == "approval" and len(w.tree(w.nas)) == 8
+
+
+def test_same_size_quick_edit_found_by_full_check(w):
+    a, b, _ = three(w)
+    t = os.stat(a / "one.txt").st_mtime; (a / "one.txt").write_text("9"); os.utime(a / "one.txt", (t, t))
+    w.sync("a", full=True); assert (w.nas / "one.txt").read_text() == "9"
+
+
+def test_crash_lock_is_cleared(w):
+    a, *_ = three(w); w.use("a")
+    home = c.write_profile(w.pairs["a"]); (home / "lkdeadbeef").write_text("x")
+    for f in home.glob("ar*"): (home / ("lk" + f.name[2:])).write_text("x")
+    put(a / "n.txt", "n"); assert w.sync("a")["status"] == "ok"
+
+
+def test_one_run_at_a_time(w):
+    import fcntl
+    three(w); w.use("a")
+    with open(w.pairs["a"].dir / "lock", "a") as f:
+        fcntl.flock(f, fcntl.LOCK_EX); assert c.is_running(w.pairs["a"]); assert c.run(w.pairs["a"]).get("busy")
+    assert not c.is_running(w.pairs["a"])
+
+
+def test_folder_checks(w):
+    w.use("a"); h = str(w.tmp / "a"); os.makedirs(h)
+    o = [c.Pair("x", "X", h + "/X", "/mnt/n/X")]
+    for l, r in ((h, "/mnt/n/a"), (h + "/Y", h + "/Y/z"), (h + "/X/in", "/mnt/n/q"), (h + "/Y", "/mnt/n"), ("", "/a")):
+        with pytest.raises(c.SyncError): c.check_folders(l, r, o)
+    c.check_folders(h + "/Y", "/mnt/n/Y", o)
+
+
+def test_mount_script(tmp_path):
+    fstab = tmp_path / "fstab"; fstab.write_text("UUID=1 / btrfs defaults 0 0"); mp = tmp_path / "my nas"
+    bind = tmp_path / "bin"; bind.mkdir()
+    for n in ("systemctl", "mount"):
+        (bind / n).write_text("#!/bin/sh\nexit 0\n"); (bind / n).chmod(0o755)
+    s = c.mount_script("10.0.0.5", "/volume1/my data", str(mp), str(fstab))
+    for _ in range(2):
+        subprocess.run(["bash", "-c", s], check=True, env={"PATH": f"{bind}:{os.environ['PATH']}"})
+    txt = fstab.read_text(); print(txt)
+    assert txt.count("10.0.0.5:/volume1/my\\040data") == 1 and txt.startswith("UUID=1 / btrfs defaults 0 0\n")
+    for bad in (("a;b", "/x", "/m"), ("h", "x", "/m"), ("h", "/x$(id)", "/m"), ("h", "/x", "/m'\n")):
+        with pytest.raises(c.SyncError): c.mount_script(*bad)
+
+
+def test_units(w):
+    w.add("a"); p = w.pairs["a"]; p.name = "50% off"; c.apply_schedule(p)
+    s = (c.units_dir() / "nas-sync-docs.service").read_text(); assert "50%% off" in s and '"run" "docs"' in s
+    c.remove_schedule(p); assert not list(c.units_dir().glob("nas-sync-docs*"))
+
+
+def test_put_back_on_nas(w):
+    a, b, _ = three(w)
+    for i in range(30): put(a / f"m/{i}.txt", str(i), -50)
+    w.sync("a", "b"); shutil.rmtree(w.nas / "m"); st = w.sync("b")
+    c.put_back_on_nas(w.pairs["b"], st["pending"])
+    assert w.sync("b")["status"] == "ok" and w.sync("a")["status"] == "ok" and len(w.tree(a)) == len(w.tree(b)) == 33
+
+
+def test_empty_folders_first_sync(w):
+    a, b = w.add("a"), w.add("b"); t = time.time()
+    assert w.sync("a")["status"] == "ok" and time.time() - t < 10
+    put(a / "x.txt", "1"); assert w.sync("a", "b")["status"] == "ok" and w.tree(b) == ["x.txt"]
+
+
+def fake_unison(w, body):
+    d = w.tmp / "fake"; d.mkdir(); f = d / "unison"
+    f.write_text(f"#!/bin/sh\n[ \"$1\" = -version ] && {{ echo 'unison version 2.99.0'; exit; }}\n{body}\n"); f.chmod(0o755)
+    w.mp.setenv("PATH", f"{d}:{os.environ['PATH']}")
+
+
+def test_unknown_question_stops(w):
+    w.add("a"); w.mp.setattr(c, "QUESTION_WAIT", 1)
+    fake_unison(w, "printf 'Shall I launch it? [yes/no] '; exec sleep 60")
+    t = time.time(); st = w.sync("a")
+    assert st["status"] == "error" and "Shall I launch it?" in st["message"] and time.time() - t < 12
+
+
+def test_stop_a_stuck_sync(w):
+    import threading
+    w.add("a"); fake_unison(w, "echo hello; exec sleep 60")
+    threading.Timer(1.5, lambda: os.kill(os.getpid(), signal.SIGTERM)).start()
+    t = time.time(); assert w.sync("a")["status"] == "stopped" and time.time() - t < 8

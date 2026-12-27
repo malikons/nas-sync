@@ -1,0 +1,1331 @@
+"""The terminal app: setup wizard, dashboard and day-to-day screens."""
+from __future__ import annotations
+
+import os
+import subprocess
+import tempfile
+import time
+from datetime import datetime
+from pathlib import Path
+
+from rich.text import Text
+from textual import on, work
+from textual.app import App, ComposeResult
+from textual.binding import Binding
+from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.screen import ModalScreen, Screen
+from textual.theme import Theme
+from textual.widgets import (Button, Checkbox, ContentSwitcher, DataTable, Footer, Input, Label, OptionList,
+                             ProgressBar, RichLog, Select, Static, TabbedContent, TabPane)
+from textual.widgets.option_list import Option
+
+from . import __version__, core
+from .core import Pair, SyncError, size_text
+
+THEME = Theme(name="harbour", primary="#6CB6D9", secondary="#8FA8B8", accent="#F2B84B", success="#7FC29B",
+              warning="#F2B84B", error="#EE7F6D", foreground="#DCE5EA", background="#10191F", surface="#16232B",
+              panel="#1E2F39", dark=True)
+OK, WARN, BAD, DIM, HI = "#7FC29B", "#F2B84B", "#EE7F6D", "#8FA8B8", "#6CB6D9"
+INTERVALS = [("Every minute", 1), ("Every 5 minutes", 5), ("Every 10 minutes", 10), ("Every 30 minutes", 30),
+             ("Every hour", 60), ("Every 6 hours", 360), ("Once a day", 1440)]
+
+
+def ago(t: float | None) -> str:
+    if not t:
+        return "never"
+    s = max(0, time.time() - t)
+    if s < 60:
+        return "just now"
+    if s < 3600:
+        return f"{int(s // 60)} min ago"
+    if s < 86400:
+        return f"{int(s // 3600)} h ago"
+    return datetime.fromtimestamp(t).strftime("%d %b %H:%M")
+
+
+def when(t: float) -> str:
+    return datetime.fromtimestamp(t).strftime("%d %b %Y %H:%M")
+
+
+def plural(n: int, one: str, many: str | None = None) -> str:
+    return f"{n} {one if n == 1 else many or one + 's'}"
+
+
+def show(path: str) -> str:
+    home = str(Path.home())
+    text = "~" + path[len(home):] if path == home or path.startswith(home + "/") else path
+    return text.encode("utf-8", "replace").decode()
+
+
+# ------------------------------------------------------------------ dialogs
+class Ask(ModalScreen[bool]):
+    BINDINGS = [Binding("escape", "no", "Cancel")]
+
+    def __init__(self, title: str, body: str, yes: str, danger: bool = False) -> None:
+        super().__init__()
+        self._t, self._b, self._y, self._d = title, body, yes, danger
+
+    def compose(self) -> ComposeResult:
+        with Vertical(classes="dialog"):
+            yield Label(self._t, classes="h1", markup=False)
+            with VerticalScroll(classes="dialog-body"):
+                yield Static(self._b, markup=False)
+            with Horizontal(classes="buttons"):
+                yield Button(self._y, id="yes", variant="error" if self._d else "primary")
+                yield Button("Cancel", id="no")
+
+    def on_mount(self) -> None:
+        self.query_one("#no" if self._d else "#yes").focus()
+
+    @on(Button.Pressed)
+    def _done(self, e: Button.Pressed) -> None:
+        self.dismiss(e.button.id == "yes")
+
+    def action_no(self) -> None:
+        self.dismiss(False)
+
+
+class AskText(ModalScreen[str]):
+    BINDINGS = [Binding("escape", "no", "Cancel")]
+
+    def __init__(self, title: str, value: str, yes: str) -> None:
+        super().__init__()
+        self._t, self._v, self._y = title, value, yes
+
+    def compose(self) -> ComposeResult:
+        with Vertical(classes="dialog"):
+            yield Label(self._t, classes="h1", markup=False)
+            yield Input(self._v, id="text")
+            with Horizontal(classes="buttons"):
+                yield Button(self._y, id="yes", variant="primary")
+                yield Button("Cancel", id="no")
+
+    @on(Input.Submitted)
+    def _enter(self) -> None:
+        self.dismiss(self.query_one("#text", Input).value)
+
+    @on(Button.Pressed)
+    def _done(self, e: Button.Pressed) -> None:
+        self.dismiss(self.query_one("#text", Input).value if e.button.id == "yes" else "")
+
+    def action_no(self) -> None:
+        self.dismiss("")
+
+
+class PickTable(DataTable):
+    """A table where Space marks several rows."""
+    BINDINGS = [Binding("space", "mark", "Mark")]
+
+    def __init__(self, **kw) -> None:
+        super().__init__(cursor_type="row", cursor_foreground_priority="renderable", **kw)
+        self.items: list[dict] = []
+        self.marked: set[int] = set()
+
+    def fill(self, columns: list[str], items: list[dict], row) -> None:
+        self.clear(columns=True)
+        self.marked.clear()
+        self.items = items
+        self.add_column(" ", width=1, key="mark")
+        for col in columns:
+            self.add_column(col, key=col)
+        for i, it in enumerate(items):
+            self.add_row("", *row(it), key=str(i))
+
+    def action_mark(self) -> None:
+        if not self.items or self.cursor_row >= len(self.items):
+            return
+        i = self.cursor_row
+        self.marked ^= {i}
+        self.update_cell(str(i), "mark", Text("●", HI) if i in self.marked else "")
+        self.action_cursor_down()
+
+    def chosen(self) -> list[dict]:
+        if self.marked:
+            return [self.items[i] for i in sorted(self.marked)]
+        return [self.items[self.cursor_row]] if self.items and 0 <= self.cursor_row < len(self.items) else []
+
+
+class Sub(Screen):
+    """Shared behaviour of the screens that open from the dashboard."""
+    BINDINGS = [Binding("escape", "back", "Back")]
+    heading = ""
+
+    def __init__(self, pair: Pair | None = None) -> None:
+        super().__init__()
+        self.pair = pair
+
+    def top(self, extra: str = "") -> ComposeResult:
+        t = Text(self.heading, "bold")
+        if self.pair:
+            t.append(f"  {self.pair.name}", DIM)
+        yield Static(t, classes="titlebar")
+
+    def action_back(self) -> None:
+        self.app.pop_screen()
+
+    def fail(self, e: Exception) -> None:
+        text = str(e) if isinstance(e, SyncError) else f"{getattr(e, 'strerror', None) or e}"
+        self.app.call_from_thread(self.notify, text, severity="error", timeout=10, markup=False)
+
+    def say(self, text: str) -> None:
+        self.app.call_from_thread(self.notify, text, timeout=6, markup=False)
+
+
+# ------------------------------------------------------------------ setup wizard
+class Wizard(Screen):
+    BINDINGS = [Binding("escape", "back", "Back")]
+    STEPS = ["check", "nas", "folders", "rules", "review"]
+    TITLES = {"check": "Check this computer", "nas": "Find your NAS", "folders": "Choose the folders",
+              "rules": "Set the rules", "review": "Review and start"}
+
+    def __init__(self, first: bool) -> None:
+        super().__init__()
+        self.first = first
+        self.steps = self.STEPS if first else self.STEPS[1:]
+        self.at = 0
+        self.ready = False
+        self.mount_root = ""
+        self.draft: Pair | None = None
+
+    def compose(self) -> ComposeResult:
+        yield Static(id="wizbar", classes="titlebar")
+        with Horizontal(id="wizmain"):
+            yield Static(id="rail")
+            with ContentSwitcher(initial=self.steps[0], id="switch"):
+                with VerticalScroll(id="check"):
+                    yield Label("Welcome to NAS Sync", classes="h1")
+                    yield Static("It keeps folders on this computer in step with a folder on your NAS, and through it "
+                                 "with your other computers. First, a quick check.", classes="lead")
+                    yield Static("Checking…", id="checks")
+                    yield Button("Check again", id="recheck")
+                with VerticalScroll(id="nas"):
+                    yield Label("Where is your NAS on this computer?", classes="h1")
+                    yield Static("These network folders are already set up:", id="nas-lead", classes="lead")
+                    yield OptionList(id="mounts")
+                    yield Static(id="nas-picked", classes="hint")
+                    yield Checkbox("My NAS isn't connected yet: help me connect an NFS share", id="want-mount")
+                    with Vertical(id="mountbox"):
+                        yield Label("NAS address")
+                        yield Input(placeholder="192.168.1.20 or nas.example.com", id="server")
+                        yield Button("Look for shares", id="exports-btn")
+                        yield Label("Share on the NAS")
+                        yield Select([], prompt="Type an address and look for shares first", id="export")
+                        yield Label("Connect it to this folder here")
+                        yield Input(value="/mnt/nas", id="mountpoint")
+                        yield Button("Connect…", id="mount-btn", variant="primary")
+                with VerticalScroll(id="folders"):
+                    yield Label("Which folders should stay in step?", classes="h1")
+                    yield Label("Name")
+                    yield Input(value="Sync", id="name")
+                    yield Label("Folder on this computer")
+                    yield Input(value="~/Sync", id="local")
+                    yield Label("Folder on the NAS")
+                    yield Input(id="remote")
+                    yield Static("Folders that don't exist yet are created. To share files between computers, "
+                                 "use the same NAS folder on each one.", classes="hint")
+                    yield Checkbox("Use it even though it isn't on a network drive", id="notnet")
+                    yield Static(id="folder-err", classes="err")
+                with VerticalScroll(id="rules"):
+                    yield Label("How should it behave?", classes="h1")
+                    yield Label("Sync")
+                    yield Select(INTERVALS, value=10, allow_blank=False, id="interval")
+                    yield Checkbox("Deleting a file here removes it from this computer only", value=True, id="protect")
+                    yield Static(id="protect-hint", classes="hint")
+                    yield Label("Ask first before a sync removes more than this many files")
+                    yield Input(value="20", type="integer", id="max_delete")
+                    yield Label("Old versions of each file to keep on this computer (0 for none)")
+                    yield Input(value="5", type="integer", id="versions")
+                    yield Label("Skip files and folders with these names (separate with commas)")
+                    yield Input(value=", ".join(core.DEFAULT_IGNORE), id="ignore")
+                    yield Checkbox("Show a desktop notification when something needs attention", value=True, id="notify")
+                    yield Static(id="rule-err", classes="err")
+                with VerticalScroll(id="review"):
+                    yield Label("Ready to start?", classes="h1")
+                    yield Static(id="summary")
+                    yield Static("Comparing the two folders…", id="compare")
+                    yield Static(id="review-err", classes="err")
+        with Horizontal(classes="buttons", id="wizbuttons"):
+            yield Button("Back", id="back")
+            yield Button("Next", id="next", variant="primary")
+        yield Footer(compact=True, show_command_palette=False)
+
+    def on_mount(self) -> None:
+        self.query_one("#mountbox").display = False
+        self.query_one("#notnet").display = False
+        self._show_protect(True)
+        self.go(0)
+
+    @property
+    def step(self) -> str:
+        return self.steps[self.at]
+
+    def go(self, at: int) -> None:
+        self.at = at
+        self.query_one("#switch", ContentSwitcher).current = self.step
+        self.query_one("#wizbar", Static).update(Text.assemble(
+            ("NAS Sync", "bold"), (f"  {'Setup' if self.first else 'Add a folder'}, step {at + 1} of {len(self.steps)}", DIM)))
+        rail = Text()
+        for i, s in enumerate(self.steps):
+            mark, style = ("✓", OK) if i < at else ("●", f"bold {HI}") if i == at else ("○", DIM)
+            rail.append(f"{mark} {self.TITLES[s]}\n\n", style)
+        self.query_one("#rail", Static).update(rail)
+        self.query_one("#back", Button).label = "Quit" if at == 0 and self.first else "Cancel" if at == 0 else "Back"
+        nxt = self.query_one("#next", Button)
+        nxt.label = "Start syncing" if self.step == "review" else "Next"
+        nxt.disabled = False
+        if self.step == "check":
+            nxt.disabled = not self.ready
+            self.check()
+        elif self.step == "nas":
+            self.list_mounts()
+        elif self.step == "folders":
+            self.query_one("#name").focus()
+        elif self.step == "rules":
+            self.query_one("#interval").focus()
+        elif self.step == "review":
+            self.start_compare()
+
+    # step 1
+    @on(Button.Pressed, "#recheck")
+    def check(self) -> None:
+        self.query_one("#checks", Static).update("Checking…")
+        self._check()
+
+    @work(thread=True, exclusive=True, group="check")
+    def _check(self) -> None:
+        v, sched = core.unison_version(), core.scheduler_ok()
+        t = Text()
+
+        def line(ok: str, title: str, detail: str) -> None:
+            t.append({"ok": "✓ ", "warn": "! ", "bad": "✗ "}[ok], {"ok": OK, "warn": WARN, "bad": BAD}[ok])
+            t.append(title + "\n", "bold")
+            t.append(f"  {detail}\n\n", DIM)
+
+        ready = core.version_ok(v)
+        if ready:
+            line("ok", "Unison is installed", f"Version {v}. It does the copying.")
+        else:
+            line("bad", "Unison is needed" if not v else f"Unison {v} is too old",
+                 f"Open another terminal and run:  {core.install_hint()}\n  Then press “Check again”.")
+        if sched:
+            line("ok", "Automatic syncing works", "systemd starts each sync in the background.")
+        else:
+            line("warn", "No systemd user session", "You can continue, but folders sync only when you ask.")
+        if core.old_script_present():
+            line("ok", "Earlier sync script found", "Its timer is turned off when you finish, so the two don't clash.")
+
+        def done() -> None:
+            self.ready = ready
+            self.query_one("#checks", Static).update(t)
+            if self.step == "check":
+                self.query_one("#next", Button).disabled = not ready
+                if ready:
+                    self.query_one("#next").focus()
+        self.app.call_from_thread(done)
+
+    # step 2
+    def list_mounts(self) -> None:
+        box = self.query_one("#mounts", OptionList)
+        box.clear_options()
+        self._mounts = core.network_mounts()
+        for mp, src, fs in self._mounts:
+            box.add_option(Option(Text.assemble((mp, "bold"), (f"   {src} ({fs})", DIM))))
+        box.display = bool(self._mounts)
+        self.query_one("#nas-lead", Static).update(
+            "Choose the network folder to use, or press Next to type a path yourself." if self._mounts else
+            "No network folders are connected yet. Connect one below, or press Next to type a path yourself.")
+        if self._mounts:
+            keep = next((i for i, m in enumerate(self._mounts) if m[0] == self.mount_root), 0)
+            box.highlighted = keep
+            box.focus()
+        else:
+            self.query_one("#want-mount", Checkbox).value = True
+
+    @on(OptionList.OptionHighlighted, "#mounts")
+    def _pick(self, e: OptionList.OptionHighlighted) -> None:
+        self.mount_root = self._mounts[e.option_index][0]
+        self.query_one("#nas-picked", Static).update(f"Using {self.mount_root}")
+
+    @on(OptionList.OptionSelected, "#mounts")
+    def _pick_enter(self) -> None:
+        self.next()
+
+    @on(Checkbox.Changed, "#want-mount")
+    def _want(self, e: Checkbox.Changed) -> None:
+        self.query_one("#mountbox").display = e.value
+        if e.value:
+            self.query_one("#server").focus()
+
+    @on(Button.Pressed, "#exports-btn")
+    @on(Input.Submitted, "#server")
+    def _look(self) -> None:
+        self.query_one("#exports-btn", Button).disabled = True
+        self._exports(self.query_one("#server", Input).value.strip())
+
+    @work(thread=True, exclusive=True, group="exports")
+    def _exports(self, server: str) -> None:
+        found, err = [], ""
+        try:
+            found = core.list_exports(server)
+            err = "" if found else f"{server} answered, but shares nothing over NFS. Turn NFS on for a folder there."
+        except (SyncError, OSError) as e:
+            err = str(e)
+
+        def done() -> None:
+            self.query_one("#exports-btn", Button).disabled = False
+            sel = self.query_one("#export", Select)
+            sel.set_options([(x, x) for x in found])
+            if found:
+                sel.value = found[0]
+                self.notify(f"Found {plural(len(found), 'share')}.")
+            else:
+                self.notify(err, severity="error", timeout=12, markup=False)
+        self.app.call_from_thread(done)
+
+    @on(Button.Pressed, "#mount-btn")
+    def _mount(self) -> None:
+        sel = self.query_one("#export", Select).value
+        try:
+            if not isinstance(sel, str):
+                raise SyncError("Look for shares first, then choose one.")
+            mp = core.clean_path(self.query_one("#mountpoint", Input).value)
+            script = core.mount_script(self.query_one("#server", Input).value.strip(), sel, mp)
+        except SyncError as e:
+            self.notify(str(e), severity="error", markup=False)
+            return
+
+        def go(yes: bool | None) -> None:
+            if yes:
+                self._run_mount(script, mp)
+        self.app.push_screen(Ask("Connect with these commands?",
+                                 "They run with sudo, so you may be asked for your password. A copy of /etc/fstab is kept "
+                                 "as /etc/fstab.nas-sync.bak.\n\n" + script, "Run them"), go)
+
+    def _run_mount(self, script: str, mp: str) -> None:
+        with tempfile.NamedTemporaryFile("w", suffix=".sh", delete=False) as f:
+            f.write(script)
+        try:
+            with self.app.suspend():
+                print("Connecting your NAS…\n")
+                rc = subprocess.run(["sudo", "bash", f.name]).returncode
+                if rc:
+                    input("\nThat didn't work. Read the message above, then press Enter to go back.")
+        except (OSError, EOFError) as e:
+            self.notify(str(e), severity="error", markup=False)
+            return
+        finally:
+            os.unlink(f.name)
+        if rc:
+            self.notify("The NAS isn't connected. If access was denied, allow this computer's IP in the NAS's NFS settings.",
+                        severity="error", timeout=15)
+        else:
+            self.notify("Connected.")
+            self.mount_root = mp
+            self.query_one("#want-mount", Checkbox).value = False
+        self.list_mounts()
+
+    # steps 3 to 5
+    @on(Checkbox.Changed, "#protect")
+    def _protect(self, e: Checkbox.Changed) -> None:
+        self._show_protect(e.value)
+
+    def _show_protect(self, on_: bool) -> None:
+        self.query_one("#protect-hint", Static).update(
+            "The NAS and your other computers keep it. To delete a file everywhere, use Browse in this app or "
+            "delete it from the NAS folder." if on_ else
+            "Deleting a file here also deletes it on the NAS and on your other computers.")
+
+    def read_folders(self) -> bool:
+        name = self.query_one("#name", Input).value.strip()
+        local = core.clean_path(self.query_one("#local", Input).value)
+        remote = core.clean_path(self.query_one("#remote", Input).value)
+        err = self.query_one("#folder-err", Static)
+        try:
+            pairs = core.load_pairs()
+            if not name:
+                raise SyncError("Give this folder a name.")
+            if any(p.name == name for p in pairs):
+                raise SyncError("Another synced folder already has this name.")
+            core.check_folders(local, remote, pairs)
+            box = self.query_one("#notnet", Checkbox)
+            if not core.is_network_path(remote) and not box.value:
+                box.display = True
+                raise SyncError(f"{remote} is on this computer's own disk. Is the NAS connected? "
+                                "Tick the box above if this is what you want.")
+        except SyncError as e:
+            err.update(Text(str(e)))
+            return False
+        err.update("")
+        self.draft = Pair(core.new_id(name, {p.id for p in pairs}), name, local, remote)
+        return True
+
+    def read_rules(self) -> bool:
+        d = self.draft
+        try:
+            read_rules(self, d)
+        except SyncError as e:
+            self.query_one("#rule-err", Static).update(Text(str(e)))
+            return False
+        self.query_one("#rule-err", Static).update("")
+        return True
+
+    def start_compare(self) -> None:
+        d = self.draft
+        t = Text()
+        for k, v in (("This computer", show(d.local)), ("NAS", show(d.remote)),
+                     ("Sync", next((a.lower() for a, b in INTERVALS if b == d.interval), f"every {d.interval} min")),
+                     ("Deleting here", "removes the file from this computer only" if d.protect else "removes the file everywhere"),
+                     ("Both changed", "the newest wins and the other is kept as a conflict copy")):
+            t.append(f"{k:<16}", DIM)
+            t.append(v + "\n")
+        self.query_one("#summary", Static).update(t)
+        self.query_one("#compare", Static).update(Text("Comparing the two folders. This can take a while over a slow link…", DIM))
+        self.query_one("#review-err", Static).update("")
+        self.query_one("#next").focus()
+        self._compare(d)
+
+    @work(thread=True, exclusive=True, group="compare")
+    def _compare(self, d: Pair) -> None:
+        try:
+            c = core.compare(d.local, d.remote, d.ignore)
+        except OSError as e:
+            self.app.call_from_thread(self.query_one("#compare", Static).update, Text(f"Couldn't compare: {e.strerror}", WARN))
+            return
+        t = Text("The first sync will:\n", "bold")
+        t.append(f"  ↑ copy {plural(c['up'], 'file')} to the NAS ({size_text(c['up_bytes'])})\n")
+        t.append(f"  ↓ copy {plural(c['down'], 'file')} to this computer ({size_text(c['down_bytes'])})\n")
+        if c["differ"]:
+            t.append(f"  ! keep both versions of {plural(c['differ'], 'file')} that differ\n", WARN)
+        if c["same"]:
+            t.append(f"  ✓ leave {plural(c['same'], 'matching file')} as they are\n", OK)
+        t.append("  Nothing is deleted.", DIM)
+        self.app.call_from_thread(self.query_one("#compare", Static).update, t)
+
+    @on(Button.Pressed, "#next")
+    def next(self) -> None:
+        s = self.step
+        if s == "nas":
+            box = self.query_one("#remote", Input)
+            if self.mount_root and not box.value.startswith(self.mount_root + "/"):
+                box.value = os.path.join(self.mount_root, "Sync")
+        if s == "folders" and not self.read_folders():
+            return
+        if s == "rules" and not self.read_rules():
+            return
+        if s == "review":
+            self.query_one("#next", Button).disabled = True
+            self._finish(self.draft)
+            return
+        self.go(self.at + 1)
+
+    @work(thread=True, exclusive=True, group="finish")
+    def _finish(self, d: Pair) -> None:
+        try:
+            core.connect(d)
+            core.install_self()
+            if core.old_script_present():
+                core.retire_old_script()
+            core.save_pairs([*core.load_pairs(), d])
+            warn = core.apply_schedule(d)
+            core.start_run(d)
+        except (SyncError, OSError) as e:
+            def bad() -> None:
+                self.query_one("#review-err", Static).update(Text(str(e)))
+                self.query_one("#next", Button).disabled = False
+            self.app.call_from_thread(bad)
+            return
+
+        def done() -> None:
+            self.app.switch_screen(Dashboard(select=d.id))
+            self.app.notify(warn or f"“{d.name}” is set up. The first sync has started.",
+                            severity="warning" if warn else "information", timeout=10, markup=False)
+        self.app.call_from_thread(done)
+
+    @on(Button.Pressed, "#back")
+    def action_back(self) -> None:
+        if self.at:
+            self.go(self.at - 1)
+        elif self.first:
+            self.app.exit()
+        else:
+            self.app.switch_screen(Dashboard())
+
+
+def read_rules(screen: Screen, p: Pair) -> None:
+    def number(id_: str, what: str, lo: int, hi: int) -> int:
+        try:
+            n = int(screen.query_one(id_, Input).value)
+        except ValueError:
+            n = -1
+        if not lo <= n <= hi:
+            raise SyncError(f"{what} must be a number from {lo} to {hi}.")
+        return n
+    p.max_delete = number("#max_delete", "The number of files to ask about", 1, 1_000_000)
+    p.versions = number("#versions", "The number of old versions", 0, 100)
+    p.interval = screen.query_one("#interval", Select).value
+    p.protect = screen.query_one("#protect", Checkbox).value
+    p.notify = screen.query_one("#notify", Checkbox).value
+    p.ignore = [x.strip() for x in screen.query_one("#ignore", Input).value.split(",") if x.strip()]
+    if any("/" in x for x in p.ignore):
+        raise SyncError("Skip names can't contain slashes. Use the file or folder name only.")
+
+
+# ------------------------------------------------------------------ dashboard
+class Dashboard(Screen):
+    BINDINGS = [Binding("s", "sync", "Sync"), Binding("b", "browse", "Browse"), Binding("r", "review", "Review"),
+                Binding("u", "recover", "Recover"), Binding("l", "activity", "Log"),
+                Binding("e", "settings", "Edit"), Binding("p", "pause", "Pause"), Binding("a", "add", "Add"),
+                Binding("h", "health", "Health"), Binding("q", "app.quit", "Quit"),
+                Binding("x", "stop", "Stop sync", show=False)]
+
+    def __init__(self, select: str | None = None) -> None:
+        super().__init__()
+        self.pairs: list[Pair] = []
+        self.want = select
+        self.conflicts: dict[str, int] = {}
+        self.seen: dict[str, float] = {}
+
+    def compose(self) -> ComposeResult:
+        yield Static(id="bar", classes="titlebar")
+        yield DataTable(id="folders-table", cursor_type="row", cursor_foreground_priority="renderable")
+        with VerticalScroll(id="detail"):
+            yield Static(id="detail-text")
+            yield ProgressBar(id="progress", total=100, show_eta=False)
+        yield Footer(compact=True, show_command_palette=False)
+
+    def on_mount(self) -> None:
+        t = self.query_one("#folders-table", DataTable)
+        for col in ("Folder", "Status", "Last good sync", "Next sync", "To review"):
+            t.add_column(col, key=col)
+        self.reload()
+        self.set_interval(1, self.refresh_rows)
+        t.focus()
+
+    def on_screen_resume(self) -> None:
+        if self.is_mounted and self.query("#folders-table"):
+            self.reload()
+
+    def reload(self) -> None:
+        try:
+            self.pairs = core.load_pairs()
+        except SyncError as e:
+            self.notify(str(e), severity="error", timeout=30, markup=False)
+            return
+        if not self.pairs:
+            self.app.switch_screen(Wizard(first=True))
+            return
+        t = self.query_one("#folders-table", DataTable)
+        keep = self.want or (self.current.id if self.current else None)
+        self.want = None
+        t.clear()
+        for p in self.pairs:
+            t.add_row(*[""] * 5, key=p.id)
+        i = next((i for i, p in enumerate(self.pairs) if p.id == keep), 0)
+        t.move_cursor(row=i)
+        self.seen.clear()
+        self.refresh_rows()
+
+    @property
+    def current(self) -> Pair | None:
+        t = self.query_one("#folders-table", DataTable)
+        return self.pairs[t.cursor_row] if self.pairs and 0 <= t.cursor_row < len(self.pairs) else None
+
+    def refresh_rows(self) -> None:
+        if self.app.screen is not self:
+            return
+        t = self.query_one("#folders-table", DataTable)
+        states = {}
+        for p in self.pairs:
+            st = core.read_state(p)
+            states[p.id] = st = {**st, "running": core.is_running(p)}
+            if self.seen.get(p.id) != st.get("finished", 0):
+                self.seen[p.id] = st.get("finished", 0)
+                self.count_conflicts(p)
+            todo = self.todo(p, st)
+            vals = (Text(p.name, "bold"), self.status(p, st), ago(st.get("last_ok")), self.next_time(p, st),
+                    Text(str(todo), f"bold {WARN}") if todo else Text("nothing", DIM))
+            for col, v in zip(("Folder", "Status", "Last good sync", "Next sync", "To review"), vals):
+                t.update_cell(p.id, col, v, update_width=True)
+        busy = sum(s["running"] for s in states.values())
+        todo = sum(self.todo(p, states[p.id]) for p in self.pairs)
+        bits = [plural(len(self.pairs), "folder")]
+        if busy:
+            bits.append(f"{busy} syncing")
+        bits.append(plural(todo, "thing") + " to review" if todo else "nothing to review")
+        self.query_one("#bar", Static).update(Text.assemble(("NAS Sync", "bold"), ("  " + ", ".join(bits), DIM)))
+        if self.current:
+            self.draw_detail(self.current, states[self.current.id])
+
+    @work(thread=True, group="conflicts")
+    def count_conflicts(self, p: Pair) -> None:
+        n = len(core.list_conflicts(p))
+        self.conflicts[p.id] = n
+
+    def todo(self, p: Pair, st: dict) -> int:
+        return (1 if st.get("status") == "approval" else 0) + self.conflicts.get(p.id, 0) + len(st.get("failed", [])) \
+            + len(st.get("stuck", []))
+
+    @staticmethod
+    def status(p: Pair, st: dict) -> Text:
+        if st["running"]:
+            pr = st.get("progress")
+            return Text(f"↻ {st.get('phase') or 'Syncing'}" + (f" {pr[0]}%" if pr else "")
+                        + (f", {int((time.time() - st['started']) // 60)} min" if time.time() - st.get("started", time.time()) >= 60 else ""), HI)
+        if p.paused:
+            return Text("‖ Paused", DIM)
+        return {"ok": Text("✓ Up to date", OK), "error": Text("✗ Problem", BAD), "approval": Text("! Needs approval", WARN),
+                "offline": Text("○ NAS offline", WARN), "stopped": Text("■ Stopped", DIM)}.get(
+                    st.get("status"), Text("○ Not synced yet", DIM))
+
+    @staticmethod
+    def next_time(p: Pair, st: dict) -> str:
+        if p.paused:
+            return "paused"
+        if st["running"]:
+            return "now"
+        left = (st.get("finished") or 0) + p.interval * 60 - time.time()
+        return f"in {int(left // 60) + 1} min" if left > 0 else "soon"
+
+    def draw_detail(self, p: Pair, st: dict) -> None:
+        t = Text()
+        t.append(f"{show(p.local)}", "bold")
+        t.append("  ⇄  ", HI)
+        t.append(f"{show(p.remote)}\n", "bold")
+        if st.get("message") and not st["running"]:
+            t.append(f"\n{st['message']}\n", BAD if st.get("status") == "error" else WARN)
+        if st.get("status") == "approval":
+            t.append("Press r to review.\n", WARN)
+        last = core.read_history(p, 1)
+        if last:
+            e = last[0]
+            t.append(f"\nLast changes, {ago(e['time'])}: ", DIM)
+            parts = [f"{e['up']} sent" if e["up"] else "", f"{e['down']} received" if e["down"] else "",
+                     f"{e['del_local']} removed here" if e["del_local"] else "",
+                     f"{e['del_remote']} removed on the NAS" if e["del_remote"] else "",
+                     f"{e['failed'] and len(e['failed'])} failed" if e["failed"] else ""]
+            t.append(", ".join(x for x in parts if x) or "none")
+            t.append(f" in {e['seconds']:.0f} s\n")
+        if st.get("kept"):
+            t.append(f"{plural(len(st['kept']), 'item')} deleted here but kept on the NAS (press r)\n", DIM)
+        n = self.conflicts.get(p.id, 0)
+        if n:
+            t.append(f"{plural(n, 'conflict copy', 'conflict copies')} to settle (press r)\n", WARN)
+        t.append(f"\nDeleting here {'removes a file from this computer only' if p.protect else 'removes a file everywhere'}. "
+                 f"Syncs {next((a.lower() for a, b in INTERVALS if b == p.interval), f'every {p.interval} min')}.", DIM)
+        self.query_one("#detail-text", Static).update(t)
+        bar = self.query_one("#progress", ProgressBar)
+        bar.display = bool(st["running"] and st.get("progress"))
+        if bar.display:
+            bar.update(progress=st["progress"][0])
+
+    @on(DataTable.RowHighlighted, "#folders-table")
+    def _moved(self) -> None:
+        if self.current:
+            self.draw_detail(self.current, {**core.read_state(self.current), "running": core.is_running(self.current)})
+
+    def action_sync(self) -> None:
+        p = self.current
+        if p and core.is_running(p):
+            self.notify("This folder is already syncing. Press x to stop it.")
+        elif p:
+            core.start_run(p)
+            self.notify(f"Syncing “{p.name}”. You can close this window; it carries on.", markup=False)
+
+    def action_stop(self) -> None:
+        if self.current:
+            core.stop_run(self.current)
+
+    @work(thread=True, exclusive=True, group="pause")
+    def action_pause(self) -> None:
+        cur = self.current
+        if not cur:
+            return
+        pairs = core.load_pairs()
+        p = next(x for x in pairs if x.id == cur.id)
+        p.paused = not p.paused
+        core.save_pairs(pairs)
+        core.apply_schedule(p)
+        self.app.call_from_thread(self.reload)
+        self.app.call_from_thread(self.notify, "Paused. “Sync now” still works." if p.paused else "Resumed.")
+
+    def action_browse(self) -> None:
+        self.current and self.app.push_screen(Browse(self.current))
+
+    def action_review(self) -> None:
+        self.current and self.app.push_screen(Review(self.current))
+
+    def action_recover(self) -> None:
+        self.current and self.app.push_screen(Recover(self.current))
+
+    def action_activity(self) -> None:
+        self.current and self.app.push_screen(Activity(self.current))
+
+    def action_settings(self) -> None:
+        self.current and self.app.push_screen(Settings(self.current))
+
+    def action_health(self) -> None:
+        self.app.push_screen(Health())
+
+    def action_add(self) -> None:
+        self.app.switch_screen(Wizard(first=False))
+
+
+# ------------------------------------------------------------------ browse the NAS
+class Browse(Sub):
+    heading = "Browse NAS"
+    BINDINGS = [Binding("enter", "open", "Open folder", show=True), Binding("backspace", "up", "Up"),
+                Binding("d", "delete", "Delete everywhere"), Binding("n", "rename", "Rename everywhere"),
+                Binding("c", "copy", "Copy here")]
+
+    def __init__(self, pair: Pair) -> None:
+        super().__init__(pair)
+        self.rel = ""
+
+    def compose(self) -> ComposeResult:
+        yield from self.top()
+        yield Static(id="crumb", classes="crumb")
+        yield PickTable(id="files")
+        yield Footer(compact=True, show_command_palette=False)
+
+    def on_mount(self) -> None:
+        self.load()
+
+    def load(self) -> None:
+        self.query_one("#crumb", Static).update(Text(f"{show(self.pair.remote)}/{self.rel}   loading…", DIM))
+        self._load(self.rel)
+
+    @work(thread=True, exclusive=True, group="load")
+    def _load(self, rel: str) -> None:
+        try:
+            items = core.list_dir(self.pair, rel)
+        except (SyncError, OSError) as e:
+            self.fail(e)
+            return
+
+        def done() -> None:
+            self.rel = rel
+            t = self.query_one("#files", PickTable)
+            t.fill(["Name", "Size", "Changed", "On this computer"], items, lambda i: (
+                Text(("▸ " if i["dir"] else "  ") + show(i["name"]), "bold" if i["dir"] else ""),
+                "" if i["dir"] else size_text(i["size"]), when(i["mtime"]),
+                Text("yes", OK) if i["here"] else Text("NAS only", WARN)))
+            self.query_one("#crumb", Static).update(Text(
+                f"{show(self.pair.remote)}/{rel}   {plural(len(items), 'item')}" + ("" if items else ". Nothing here yet.") + ".  Enter opens a folder, Space marks several.", DIM))
+            t.focus()
+        self.app.call_from_thread(done)
+
+    @on(DataTable.RowSelected)
+    def action_open(self) -> None:
+        t = self.query_one(PickTable)
+        if t.items and t.items[t.cursor_row]["dir"]:
+            self.rel = t.items[t.cursor_row]["path"]
+            self.load()
+
+    def action_up(self) -> None:
+        if self.rel:
+            self.rel = os.path.dirname(self.rel)
+            self.load()
+
+    def action_delete(self) -> None:
+        got = self.query_one(PickTable).chosen()
+        if not got:
+            return
+        names = "\n".join("• " + show(g["path"]) + ("/" if g["dir"] else "") for g in got[:12])
+        more = f"\n…and {len(got) - 12} more" if len(got) > 12 else ""
+
+        def go(yes: bool | None) -> None:
+            if yes:
+                self._delete([g["path"] for g in got])
+        self.app.push_screen(Ask(f"Delete {plural(len(got), 'item')} everywhere?",
+                                 f"{names}{more}\n\nThey move to the NAS trash, and each computer removes its copy at its next "
+                                 "sync. You can restore them under Recover until you empty the trash.",
+                                 "Delete everywhere", danger=True), go)
+
+    @work(thread=True, group="act")
+    def _delete(self, rels: list[str]) -> None:
+        try:
+            n = core.delete_everywhere(self.pair, rels)
+            core.start_run(self.pair, "--approve", str(core.count_files(self.pair.local, rels)))
+        except (SyncError, OSError) as e:
+            self.fail(e)
+        else:
+            self.say(f"Moved {plural(n, 'item')} to the NAS trash.")
+        self.app.call_from_thread(self.load)
+
+    def action_rename(self) -> None:
+        t = self.query_one(PickTable)
+        if not t.items:
+            return
+        it = t.items[t.cursor_row]
+
+        def go(name: str | None) -> None:
+            if name and name != it["name"]:
+                self._rename(it["path"], name)
+        self.app.push_screen(AskText("Rename everywhere", it["name"], "Rename"), go)
+
+    @work(thread=True, group="act")
+    def _rename(self, rel: str, name: str) -> None:
+        try:
+            n = core.count_files(self.pair.local, [rel])
+            core.rename_everywhere(self.pair, rel, name)
+            core.start_run(self.pair, "--approve", str(n))
+        except (SyncError, OSError) as e:
+            self.fail(e)
+        else:
+            self.say("Renamed. Each computer follows at its next sync.")
+        self.app.call_from_thread(self.load)
+
+    def action_copy(self) -> None:
+        got = [g for g in self.query_one(PickTable).chosen() if not g["here"] or g["dir"]]
+        if got:
+            self._copy([g["path"] for g in got])
+        else:
+            self.notify("That's already on this computer.")
+
+    @work(thread=True, group="act")
+    def _copy(self, rels: list[str]) -> None:
+        self.say("Copying…")
+        try:
+            for r in rels:
+                core.bring_back(self.pair, r)
+        except (SyncError, OSError) as e:
+            self.fail(e)
+        else:
+            self.say("Copied to this computer.")
+        self.app.call_from_thread(self.load)
+
+
+# ------------------------------------------------------------------ review
+class Review(Sub):
+    heading = "Review"
+
+    def compose(self) -> ComposeResult:
+        yield from self.top()
+        with TabbedContent(id="tabs"):
+            with TabPane("Large delete", id="t-delete"):
+                yield Static(id="delete-lead", classes="lead")
+                yield PickTable(id="pending")
+                with Horizontal(classes="buttons"):
+                    yield Button("Put them back on the NAS", id="putback", variant="primary")
+                    yield Button("Remove them here too", id="approve", variant="error")
+            with TabPane("Conflicts", id="t-conflicts"):
+                yield Static("Two computers changed the same file. The newest version kept the name, and the other was saved "
+                             "as a copy. Choose which to keep, or leave both.", classes="lead")
+                yield PickTable(id="conflicts")
+                with Horizontal(classes="buttons"):
+                    yield Button("Keep the current version", id="keepcur", variant="primary")
+                    yield Button("Use the saved copy", id="usecopy")
+            with TabPane("Only on the NAS", id="t-kept"):
+                yield Static("You deleted these on this computer. The NAS and your other computers still have them.", classes="lead")
+                yield PickTable(id="kept")
+                with Horizontal(classes="buttons"):
+                    yield Button("Copy back here", id="bring", variant="primary")
+                    yield Button("Delete everywhere", id="everywhere", variant="error")
+            with TabPane("Problems", id="t-problems"):
+                yield Static("These couldn't be synced. The reason is in the log.", classes="lead")
+                yield PickTable(id="problems")
+        yield Footer(compact=True, show_command_palette=False)
+
+    def on_mount(self) -> None:
+        self.load(first=True)
+
+    def load(self, first: bool = False) -> None:
+        st = core.read_state(self.pair)
+        self.n_delete = st.get("pending_count", 0) if st.get("status") == "approval" else 0
+        pend = st.get("pending", []) if self.n_delete else []
+        path = lambda i: (show(i["path"]),)
+        self.query_one("#delete-lead", Static).update(
+            f"{plural(self.n_delete, 'file')} disappeared from the NAS. This computer still has them, and nothing was changed."
+            if self.n_delete else "No large deletes are waiting.")
+        self.query_one("#pending", PickTable).fill(["Would be removed here"], [{"path": p} for p in pend], path)
+        self.query_one("#kept", PickTable).fill(["File or folder"], [{"path": p} for p in st.get("kept", [])], path)
+        self.query_one("#problems", PickTable).fill(
+            ["File or folder"], [{"path": p} for p in [*st.get("failed", []), *st.get("stuck", [])]], path)
+        for b in ("#putback", "#approve"):
+            self.query_one(b, Button).disabled = not pend
+        for b in ("#bring", "#everywhere"):
+            self.query_one(b, Button).disabled = not st.get("kept")
+        self._conflicts(first, bool(pend), bool(st.get("kept")))
+
+    @work(thread=True, exclusive=True, group="load")
+    def _conflicts(self, first: bool, pend: bool, kept: bool) -> None:
+        items = core.list_conflicts(self.pair)
+
+        def done() -> None:
+            self.query_one("#conflicts", PickTable).fill(["File", "Current version", "Saved copy"], items, lambda i: (
+                show(i["orig"]),
+                f"{when(i['cur_mtime'])}, {size_text(i['cur_size'])}" if i["cur_mtime"] else "deleted",
+                f"{when(i['mtime'])}, {size_text(i['size'])}"))
+            for b in ("#keepcur", "#usecopy"):
+                self.query_one(b, Button).disabled = not items
+            if first:
+                tab = "t-delete" if pend else "t-conflicts" if items else "t-kept" if kept else "t-conflicts"
+                self.query_one("#tabs", TabbedContent).active = tab
+        self.app.call_from_thread(done)
+
+    @work(thread=True, group="act")
+    def act(self, text: str, fn, sync: tuple | None = ()) -> None:
+        try:
+            fn()
+            if sync is not None:
+                core.start_run(self.pair, *sync)
+        except (SyncError, OSError) as e:
+            self.fail(e)
+        else:
+            self.say(text)
+            time.sleep(1.5)
+        self.app.call_from_thread(self.load)
+
+    @on(Button.Pressed)
+    def pressed(self, e: Button.Pressed) -> None:
+        b, p = e.button.id, self.pair
+        pick = lambda id_: self.query_one(id_, PickTable).chosen()
+        if b == "putback":
+            rels = core.read_state(p).get("pending", [])
+            self.act("Putting the files back on the NAS.", lambda: core.put_back_on_nas(p, rels))
+        elif b == "approve":
+            def go(yes: bool | None) -> None:
+                if yes:
+                    self.act("Approved. Removing them here.", lambda: None, ("--approve", str(self.n_delete)))
+            self.app.push_screen(Ask(f"Remove {plural(self.n_delete, 'file')} from this computer?",
+                                     "They're already gone from the NAS. " + (f"This computer keeps the last {p.versions} versions of "
+                                     "each one under Recover." if p.versions else "This folder keeps no old versions, so you can't undo this."),
+                                     "Remove them", danger=True), go)
+        elif b in ("keepcur", "usecopy") and pick("#conflicts"):
+            got = pick("#conflicts")
+            self.act(f"Settled {plural(len(got), 'conflict')}.",
+                     lambda: [core.settle_conflict(p, i, b == "usecopy") for i in got], ("--approve", str(len(got))))
+        elif b == "bring" and pick("#kept"):
+            got = pick("#kept")
+            self.act("Copied back to this computer.", lambda: [core.bring_back(p, i["path"]) for i in got])
+        elif b == "everywhere" and pick("#kept"):
+            got = [i["path"] for i in pick("#kept")]
+
+            def go2(yes: bool | None) -> None:
+                if yes:
+                    self.act("Moved to the NAS trash.", lambda: core.delete_everywhere(p, got))
+            self.app.push_screen(Ask(f"Delete {plural(len(got), 'item')} everywhere?", "\n".join("• " + show(x) for x in got[:12])
+                                     + "\n\nThey move to the NAS trash, and your other computers remove them at their next sync.",
+                                     "Delete everywhere", danger=True), go2)
+
+
+# ------------------------------------------------------------------ recover
+class Recover(Sub):
+    heading = "Recover"
+
+    def compose(self) -> ComposeResult:
+        yield from self.top()
+        with TabbedContent(id="tabs"):
+            with TabPane("NAS trash", id="t-trash"):
+                yield Static("Files you deleted everywhere with this app. Restoring one brings it back on every computer.", classes="lead")
+                yield PickTable(id="trash")
+                with Horizontal(classes="buttons"):
+                    yield Button("Restore everywhere", id="untrash", variant="primary")
+                    yield Button("Empty trash", id="empty", variant="error")
+            with TabPane("Old versions on this computer", id="t-old"):
+                yield Static("Versions that a sync replaced or removed. A restored file never overwrites the current one.", classes="lead")
+                yield PickTable(id="old")
+                with Horizontal(classes="buttons"):
+                    yield Button("Restore", id="unold", variant="primary")
+        yield Footer(compact=True, show_command_palette=False)
+
+    def on_mount(self) -> None:
+        self.load()
+
+    @work(thread=True, exclusive=True, group="load")
+    def load(self) -> None:
+        old = core.list_backups(self.pair)
+        try:
+            trash = core.list_trash(self.pair)
+        except (SyncError, OSError) as e:
+            trash = []
+            self.fail(e)
+
+        def done() -> None:
+            self.query_one("#trash", PickTable).fill(["File", "Size", "Deleted", "From"], trash, lambda i: (
+                show(i["path"]), size_text(i["size"]), f"{i['when'][:13]}:{i['when'][13:15]}", i["host"]))
+            self.query_one("#old", PickTable).fill(["File", "Size", "Version from", "Now"], old, lambda i: (
+                show(i["path"]), size_text(i["size"]), when(i["mtime"]),
+                Text("still here", DIM) if i["exists"] else Text("deleted", WARN)))
+            for b in ("#untrash", "#empty"):
+                self.query_one(b, Button).disabled = not trash
+            self.query_one("#unold", Button).disabled = not old
+        self.app.call_from_thread(done)
+
+    @work(thread=True, group="act")
+    def act(self, text: str, fn, sync: bool = True) -> None:
+        try:
+            fn()
+            if sync:
+                core.start_run(self.pair)
+        except (SyncError, OSError) as e:
+            self.fail(e)
+        else:
+            self.say(text)
+        self.app.call_from_thread(self.load)
+
+    @on(Button.Pressed)
+    def pressed(self, e: Button.Pressed) -> None:
+        p = self.pair
+        if e.button.id == "untrash":
+            got = self.query_one("#trash", PickTable).chosen()
+            self.act(f"Restored {plural(len(got), 'file')}.", lambda: [core.restore_trash(p, i["batch"], i["path"]) for i in got])
+        elif e.button.id == "unold":
+            got = self.query_one("#old", PickTable).chosen()
+            self.act(f"Restored {plural(len(got), 'version')}.", lambda: [core.restore_backup(p, i["file"], i["path"]) for i in got])
+        elif e.button.id == "empty":
+            n = len(self.query_one("#trash", PickTable).items)
+
+            def go(yes: bool | None) -> None:
+                if yes:
+                    self.act("The trash is empty.", lambda: core.empty_trash(p), sync=False)
+            self.app.push_screen(Ask("Empty the NAS trash?", f"This permanently deletes {plural(n, 'file')} from the NAS. "
+                                     "You can't undo it.", "Delete permanently", danger=True), go)
+
+
+# ------------------------------------------------------------------ activity
+class Activity(Sub):
+    heading = "Log"
+
+    def compose(self) -> ComposeResult:
+        yield from self.top()
+        with TabbedContent():
+            with TabPane("Changes", id="t-changes"):
+                yield DataTable(id="hist", cursor_type="row")
+                with VerticalScroll(id="hist-detail"):
+                    yield Static(id="hist-text")
+            with TabPane("Details", id="t-log"):
+                yield RichLog(id="log", wrap=True, highlight=False, markup=False)
+        yield Footer(compact=True, show_command_palette=False)
+
+    def on_mount(self) -> None:
+        t = self.query_one("#hist", DataTable)
+        t.add_columns("When", "Sent", "Received", "Removed here", "Removed on NAS", "Conflicts", "Failed", "Took")
+        self.hist = core.read_history(self.pair)
+        for e in self.hist:
+            n = lambda v: str(v) if v else Text("–", DIM)
+            t.add_row(when(e["time"]), n(e["up"]), n(e["down"]), n(e["del_local"]), n(e["del_remote"]), n(e["conflicts"]),
+                      Text(str(len(e["failed"])), BAD) if e["failed"] else Text("–", DIM), f"{e['seconds']:.0f} s")
+        if not self.hist:
+            self.query_one("#hist-text", Static).update("No changes synced yet.")
+        t.focus()
+        log = self.query_one("#log", RichLog)
+        try:
+            with open(self.pair.log, encoding="utf-8", errors="replace") as f:
+                log.write("".join(f.readlines()[-1000:]))
+        except OSError:
+            log.write("The log is empty.")
+
+    @on(DataTable.RowHighlighted, "#hist")
+    def _row(self, e: DataTable.RowHighlighted) -> None:
+        if not self.hist:
+            return
+        x = self.hist[e.cursor_row]
+        t = Text()
+        for key, title, sign in (("up", "Sent to the NAS", "↑"), ("down", "Received", "↓"), ("del_local", "Removed here", "−"),
+                                 ("del_remote", "Removed on the NAS", "−"), ("conflicts", "Changed on both sides", "!")):
+            if x["items"].get(key):
+                t.append(title + "\n", f"bold {HI}")
+                for p in x["items"][key]:
+                    t.append(f"  {sign} {show(p)}\n")
+        if x["failed"]:
+            t.append("Failed\n", f"bold {BAD}")
+            for p in x["failed"]:
+                t.append(f"  ✗ {show(p)}\n")
+        self.query_one("#hist-text", Static).update(t)
+
+
+# ------------------------------------------------------------------ settings
+class Settings(Sub):
+    heading = "Settings"
+    BINDINGS = [Binding("ctrl+s", "save", "Save")]
+
+    def compose(self) -> ComposeResult:
+        p = self.pair
+        yield from self.top()
+        with VerticalScroll(classes="form"):
+            yield Static(Text.assemble((show(p.local), "bold"), ("  ⇄  ", HI), (show(p.remote), "bold")), classes="lead")
+            yield Label("Name")
+            yield Input(p.name, id="name")
+            yield Label("Sync")
+            opts = INTERVALS if any(b == p.interval for _, b in INTERVALS) else [*INTERVALS, (f"Every {p.interval} minutes", p.interval)]
+            yield Select(opts, value=p.interval, allow_blank=False, id="interval")
+            yield Checkbox("Deleting a file here removes it from this computer only", p.protect, id="protect")
+            yield Label("Ask first before a sync removes more than this many files")
+            yield Input(str(p.max_delete), type="integer", id="max_delete")
+            yield Label("Old versions of each file to keep on this computer (0 for none)")
+            yield Input(str(p.versions), type="integer", id="versions")
+            yield Label("Skip files and folders with these names (separate with commas)")
+            yield Input(", ".join(p.ignore), id="ignore")
+            yield Checkbox("Show a desktop notification when something needs attention", p.notify, id="notify")
+            yield Static(id="rule-err", classes="err")
+            with Horizontal(classes="buttons"):
+                yield Button("Save", id="save", variant="primary")
+                yield Button("Full check", id="full")
+                yield Button("Reconnect folders", id="reconnect")
+                yield Button("Stop syncing this folder", id="remove", variant="error")
+        yield Footer(compact=True, show_command_palette=False)
+
+    @on(Button.Pressed, "#save")
+    def action_save(self) -> None:
+        pairs = core.load_pairs()
+        p = next(x for x in pairs if x.id == self.pair.id)
+        was = p.protect
+        try:
+            name = self.query_one("#name", Input).value.strip()
+            if not name or any(o.name == name and o.id != p.id for o in pairs):
+                raise SyncError("Choose a name that isn't empty or already in use.")
+            read_rules(self, p)
+        except SyncError as e:
+            self.query_one("#rule-err", Static).update(Text(str(e)))
+            return
+        p.name = name
+        kept = len(core.read_state(p).get("kept", []))
+
+        def save(yes: bool | None = True) -> None:
+            if yes:
+                core.save_pairs(pairs)
+                self._apply(p)
+        if was and not p.protect and kept:
+            self.app.push_screen(Ask("Turn off delete protection?", f"You've deleted {plural(kept, 'item')} here that the NAS still "
+                                     "has. The next sync would delete them on the NAS and your other computers too, without using "
+                                     "the NAS trash. Copy them back first (Review) if you want to keep them.",
+                                     "Turn it off", danger=True), save)
+        else:
+            save()
+
+    @work(thread=True)
+    def _apply(self, p: Pair) -> None:
+        warn = core.apply_schedule(p)
+        self.say(warn or "Saved.")
+        self.app.call_from_thread(self.app.pop_screen)
+
+    @on(Button.Pressed, "#full")
+    def _full(self) -> None:
+        def go(yes: bool | None) -> None:
+            if yes:
+                core.start_run(self.pair, "--full")
+                self.notify("The full check has started. Follow it on the main screen.")
+        self.app.push_screen(Ask("Run a full check?", "It reads every file on both sides to find differences that size and date don't "
+                                 "show. Over a slow link this downloads the whole folder, so it can take hours.", "Run it"), go)
+
+    @on(Button.Pressed, "#reconnect")
+    def _reconnect(self) -> None:
+        def go(yes: bool | None) -> None:
+            if yes:
+                self._do_reconnect()
+        self.app.push_screen(Ask("Reconnect these folders?", "Use this only if you moved or replaced a folder on purpose. The next sync "
+                                 "treats both sides as new: files on either side are copied to the other, nothing is deleted, and "
+                                 "files that differ are kept as conflict copies.", "Reconnect"), go)
+
+    @work(thread=True)
+    def _do_reconnect(self) -> None:
+        try:
+            pairs = core.load_pairs()
+            p = next(x for x in pairs if x.id == self.pair.id)
+            core.reset(p)
+            core.connect(p)
+            core.save_pairs(pairs)
+            core.start_run(p)
+        except (SyncError, OSError) as e:
+            self.fail(e)
+        else:
+            self.say("Reconnected. Syncing now.")
+
+    @on(Button.Pressed, "#remove")
+    def _remove(self) -> None:
+        def go(yes: bool | None) -> None:
+            if yes:
+                core.stop_run(self.pair)
+                core.remove_schedule(self.pair)
+                core.save_pairs([p for p in core.load_pairs() if p.id != self.pair.id])
+                self.app.pop_screen()
+        self.app.push_screen(Ask(f"Stop syncing “{self.pair.name}”?", "Both folders and all their files stay where they are. They just no "
+                                 "longer follow each other.", "Stop syncing", danger=True), go)
+
+
+# ------------------------------------------------------------------ health
+class Health(Sub):
+    heading = "Health check"
+    BINDINGS = [Binding("c", "check", "Check again")]
+
+    def compose(self) -> ComposeResult:
+        yield from self.top()
+        with VerticalScroll(classes="form"):
+            yield Static("Checking…", id="rows")
+        yield Footer(compact=True, show_command_palette=False)
+
+    def on_mount(self) -> None:
+        self.action_check()
+
+    def action_check(self) -> None:
+        self.query_one("#rows", Static).update("Checking…")
+        self._check()
+
+    @work(thread=True, exclusive=True)
+    def _check(self) -> None:
+        t = Text()
+        for level, title, detail in core.health(core.load_pairs()):
+            t.append({"ok": "✓ ", "warn": "! ", "bad": "✗ "}[level], {"ok": OK, "warn": WARN, "bad": BAD}[level])
+            t.append(title + "\n", "bold")
+            t.append(f"  {show(detail)}\n\n", DIM)
+        self.app.call_from_thread(self.query_one("#rows", Static).update, t)
+
+
+class NasSync(App):
+    TITLE = "NAS Sync"
+    ENABLE_COMMAND_PALETTE = False
+    HORIZONTAL_BREAKPOINTS = [(0, "-narrow"), (96, "-wide")]
+    CSS = """
+    Screen { background: $background; color: $foreground; }
+    .titlebar { height: 3; padding: 1 2; background: $surface; }
+    .h1 { text-style: bold; color: $foreground; margin-bottom: 1; }
+    .lead { margin-bottom: 1; color: $foreground; }
+    .hint { color: $secondary; margin-bottom: 1; }
+    .err { color: $error; margin-top: 1; }
+    .crumb { height: 2; padding: 0 2; margin-top: 1; }
+    .buttons { height: 3; margin-top: 1; }
+    .buttons Button { margin-right: 2; }
+    .form { padding: 1 2; }
+    Label { color: $secondary; width: 100%; height: auto; }
+    Input, Select { margin-bottom: 1; max-width: 84; }
+    Checkbox { background: transparent; border: none; padding: 0; margin-bottom: 1; width: 100%; height: auto; }
+    DataTable { background: $background; padding: 0 1; }
+    DataTable > .datatable--header { background: $background; color: $secondary; text-style: none; }
+    DataTable > .datatable--cursor { background: $panel; color: $foreground; text-style: none; }
+    #wizmain { height: 1fr; }
+    .-narrow #rail { display: none; }
+    #rail { width: 28; padding: 2 2; }
+    #switch { width: 1fr; padding: 1 3; }
+    #switch > VerticalScroll { height: 1fr; }
+    #wizbuttons { padding: 0 2 0 31; margin: 0 0 1 0; }
+    .-narrow #wizbuttons { padding: 0 3; }
+    #mounts { height: auto; max-height: 8; max-width: 84; background: $surface; border: none; padding: 1; margin-bottom: 1; }
+    #mountbox { height: auto; margin-top: 1; }
+    #mountbox Button { margin-bottom: 1; }
+    #summary { margin-bottom: 1; }
+    #folders-table { height: auto; max-height: 50%; margin: 1 1; }
+    #detail { height: 1fr; padding: 1 3; background: $surface; margin: 0 2 1 2; }
+    #progress { margin-top: 1; }
+    PickTable { height: 1fr; }
+    TabbedContent { height: 1fr; }
+    TabPane { padding: 1 2; }
+    #hist { height: 1fr; }
+    #hist-detail { height: 1fr; background: $surface; padding: 1 2; margin-top: 1; }
+    #log { background: $background; }
+    Ask, AskText { align: center middle; background: $background 70%; }
+    .dialog { width: 76; height: auto; max-height: 90%; padding: 1 3; background: $panel; }
+    .dialog-body { height: auto; max-height: 20; }
+    """
+
+    def on_mount(self) -> None:
+        self.register_theme(THEME)
+        self.theme = "harbour"
+        try:
+            pairs = core.load_pairs()
+        except SyncError as e:
+            self.exit(return_code=1, message=f"Error: {e}")
+            return
+        if pairs:
+            core.install_self()
+        self.push_screen(Dashboard() if pairs else Wizard(first=True))
