@@ -12,7 +12,8 @@ def main() -> int:
     sub = ap.add_subparsers(dest="cmd")
     r = sub.add_parser("run", help="sync one folder now (the timer uses this)")
     r.add_argument("folder")
-    r.add_argument("--approve", type=int, default=0, metavar="N", help="allow up to N local files to be removed")
+    r.add_argument("--approve", metavar="ID", help="allow the deletions in the reviewed list ID (shown when a sync "
+                   "stops for approval)")
     r.add_argument("--preview", action="store_true", help="work out the changes without making them")
     r.add_argument("--full", action="store_true", help="compare file contents, not just dates (slow)")
     r.add_argument("--manual", action="store_true", help=argparse.SUPPRESS)
@@ -27,6 +28,8 @@ def main() -> int:
                 print("A sync of this folder is already running.")
                 return 0
             print(st.get("status"), st.get("message", ""))
+            if st.get("status") == "approval" and st.get("pending_id"):
+                print(f"To remove exactly these: nas-sync run {a.folder} --approve {st['pending_id']}")
             return 1 if st.get("status") in ("error", "approval") else 0
         if a.cmd == "status":
             for p in core.load_pairs():

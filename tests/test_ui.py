@@ -94,3 +94,33 @@ async def test_everything(home, size):
         await pilot.press("p"); await until(pilot, lambda: c.load_pairs()[0].paused, "pause"); await pilot.press("a"); await until(pilot, lambda: isinstance(s(), ui.Wizard), "add")
         await click(pilot, "#back"); await until(pilot, lambda: isinstance(s(), ui.Dashboard), "back"); await pilot.press("e"); await pilot.pause(0.3)
         await click(pilot, "#remove"); await click(pilot, "#yes"); await until(pilot, lambda: isinstance(s(), ui.Wizard) and not c.load_pairs(), "removed"); assert (h / "Sync/part-1.stl").exists()
+
+
+@pytest.mark.asyncio
+async def test_approve_covers_only_what_was_shown(home):
+    h, nas = home
+    p = c.connect(c.Pair(id="docs", name="Docs", local=str(h / "Docs"), remote=str(nas / "Docs"), notify=False))
+    c.save_pairs([p])
+    for d in ("m", "n"):
+        for i in range(30):
+            f = h / "Docs" / d / f"{i}.txt"; f.parent.mkdir(parents=True, exist_ok=True); f.write_text(d)
+    assert c.run(p)["status"] == "ok"
+    shutil.rmtree(nas / "Docs" / "m"); shown = c.run(p); assert shown["status"] == "approval"
+    app = ui.NasSync()
+    async with app.run_test(size=(110, 36)) as pilot:
+        s = lambda: app.screen
+        await until(pilot, lambda: isinstance(s(), ui.Dashboard), "dashboard")
+        await pilot.press("r"); await until(pilot, lambda: s().query_one("#pending").items, "pending")
+        assert s().pending_id == shown["pending_id"]
+        # meanwhile the timer finds more deletions and stores a larger list
+        shutil.rmtree(nas / "Docs" / "n"); later = c.run(p); assert later["pending_id"] != shown["pending_id"]
+        await click(pilot, "#approve"); await click(pilot, "#yes")
+        await until(pilot, lambda: c.read_state(p).get("finished", 0) > later["finished"] and not c.is_running(p), "run")
+        assert c.read_state(p)["status"] == "approval"
+        assert len(list((h / "Docs").rglob("*.txt"))) == 60       # nothing that wasn't shown was removed
+        await pilot.press("escape"); await pilot.pause(0.3)
+        await pilot.press("r"); await until(pilot, lambda: s().query_one("#pending").items, "pending again")
+        assert s().pending_id == c.read_state(p)["pending_id"]
+        await click(pilot, "#approve"); await click(pilot, "#yes")
+        await until(pilot, lambda: c.read_state(p)["status"] == "ok" and not c.is_running(p), "approved run")
+        assert not list((h / "Docs").rglob("*.txt"))

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -651,12 +652,90 @@ def count_files(root: str, paths: list[str]) -> int:
     return n
 
 
+# ---------------------------------------------------------------- approvals
+SIDES = ("local", "nas")
+APPROVAL_ID = re.compile(r"^[0-9a-f]{16}$")
+
+
+def _side_root(pair: Pair, side: str) -> str:
+    return {"local": pair.local, "nas": pair.remote}[side]
+
+
+def files_under(root: str, rel: str) -> list[str]:
+    """rel itself if it is a file or link, else every file and link inside it (links are not followed)."""
+    p = os.path.join(root, rel)
+    if not os.path.isdir(p) or os.path.islink(p):
+        return [rel] if os.path.lexists(p) else []
+    out = []
+    for base, dirs, files in os.walk(p):
+        out += [os.path.relpath(os.path.join(base, f), root) for f in files]
+        out += [os.path.relpath(os.path.join(base, d), root) for d in dirs if os.path.islink(os.path.join(base, d))]
+    return sorted(out)
+
+
+def deletion_manifest(pair: Pair, sets: dict) -> list[dict]:
+    """Every deletion in a plan, with its side and, for a folder, the files inside it now."""
+    items = [{"side": "local", "path": x} for x in sets.get("del_local", [])]
+    items += [{"side": "nas", "path": x} for x in sets.get("del_remote", [])]
+    for it in items:
+        it["files"] = files_under(_side_root(pair, it["side"]), it["path"])
+    return items
+
+
+def save_approval(pair: Pair, items: list[dict]) -> str:
+    """Store a list of deletions under an id. Storing it approves nothing; passing the id to run() does."""
+    text = json.dumps({"items": items}, sort_keys=True, ensure_ascii=False)
+    aid = hashlib.sha256(text.encode("utf-8", "surrogateescape")).hexdigest()[:16]
+    folder = pair.dir / "approvals"
+    write_atomic(folder / f"{aid}.json", text)
+    old = sorted(folder.glob("*.json"), key=lambda f: f.stat().st_mtime, reverse=True)[50:]
+    for f in old:
+        f.unlink(missing_ok=True)
+    return aid
+
+
+def approve_paths(pair: Pair, side: str, rels: list[str]) -> str:
+    """An approval for removing exactly these paths, and what is inside them now, from one side."""
+    root = _side_root(pair, side)
+    return save_approval(pair, [{"side": side, "path": r, "files": files_under(root, r)} for r in rels])
+
+
+def load_approval(pair: Pair, aid: str) -> set[tuple[str, str]]:
+    if not APPROVAL_ID.match(aid or ""):
+        raise SyncError("That approval isn't valid. Review the deletions again.")
+    try:
+        items = json.loads((pair.dir / "approvals" / f"{aid}.json").read_text(encoding="utf-8",
+                                                                             errors="surrogateescape"))["items"]
+    except (OSError, ValueError, KeyError, TypeError):
+        raise SyncError("That approval can't be found. Review the deletions again.")
+    out = set()
+    for it in items:
+        if it.get("side") in SIDES:
+            out.add((it["side"], it["path"]))
+            out.update((it["side"], f) for f in it.get("files", []))
+    return out
+
+
+def deletions_covered(pair: Pair, sets: dict, approved: set[tuple[str, str]]) -> bool:
+    """True if every deletion in the plan, and everything inside it now, was approved for that side."""
+    for it in deletion_manifest(pair, sets):
+        if (it["side"], it["path"]) not in approved:
+            return False
+        if any((it["side"], f) not in approved for f in it["files"]):
+            return False
+    return True
+
+
 class _Stopped(Exception):
     pass
 
 
-def run(pair: Pair, approve: int = 0, preview: bool = False, full: bool = False, manual: bool = False) -> dict:
-    """One sync. Never raises for expected problems: the outcome is in the returned state."""
+def run(pair: Pair, approve: str | None = None, preview: bool = False, full: bool = False,
+        manual: bool = False) -> dict:
+    """One sync. Never raises for expected problems: the outcome is in the returned state.
+
+    approve: the id of a stored list of deletions (see save_approval). Deletions that need approval
+    go ahead only if every one of them is in that list."""
     pair.dir.mkdir(parents=True, exist_ok=True)
     lock = open(pair.dir / "lock", "a")
     try:
@@ -684,6 +763,7 @@ def run(pair: Pair, approve: int = 0, preview: bool = False, full: bool = False,
         return st
 
     try:
+        approved = load_approval(pair, approve) if approve else set()
         if not version_ok(unison_version()):
             return finish("error", "Unison 2.52 or newer is missing. Install it with: " + install_hint())
         if not os.path.isdir(pair.local) or read_marker(pair.local) != pair.share_id:
@@ -777,14 +857,20 @@ def run(pair: Pair, approve: int = 0, preview: bool = False, full: bool = False,
                               **stats)
             total = len(walk_files(pair.local)) if n_del else 0
             risky = n_del > pair.max_delete or (n_del >= 5 and n_del * 2 >= total) or (emptied and n_del > 0)
-            if risky and n_del > approve:
+            if risky and not (approved and deletions_covered(pair, sets, approved)):
+                manifest = deletion_manifest(pair, sets)
                 say("q\n")
                 proc.wait(30)
-                _log(pair, f"\n=== {datetime.now():%Y-%m-%d %H:%M:%S} stopped: {n_del} deletions need approval\n")
+                pid_ = save_approval(pair, manifest)
+                _log(pair, f"\n=== {datetime.now():%Y-%m-%d %H:%M:%S} stopped: {n_del} deletions need approval "
+                           f"(list {pid_})\n")
                 where = ("deleted on the NAS and would be removed from this machine too" if not sets["del_remote"]
                          else "deleted on one side and would be removed from the other too")
-                return finish("approval", f"{n_del} files were {where}. Nothing was changed. Review and approve first.",
-                              pending=(sets["del_local"] + sets["del_remote"])[:500], pending_count=n_del, **stats)
+                again = " Some of them weren't in what you approved." if approved else ""
+                return finish("approval", f"{n_del} files were {where}. Nothing was changed.{again} "
+                                          "Review and approve first.",
+                              pending=(sets["del_local"] + sets["del_remote"])[:500], pending_count=n_del,
+                              pending_id=pid_, **stats)
             say("y\n" if buf.endswith(PROCEED_Q) else "g\n")
             write_state(pair, phase="Copying changes")
             shown = 0.0
@@ -831,7 +917,7 @@ def run(pair: Pair, approve: int = 0, preview: bool = False, full: bool = False,
         # Exit 1 is normal when local deletions are kept on the NAS: accept it only if that is all it skipped
         good = not failed and not fatal and (rc == 0 or (rc == 1 and only_kept_skipped(buf, sets["kept"])))
         extra = dict(failed=failed, last_ok=time.time() if good else before.get("last_ok"),
-                     pending=[], pending_count=0, last=done, preview=None, **stats)
+                     pending=[], pending_count=0, pending_id=None, last=done, preview=None, **stats)
         if good:
             return finish("ok", "", **extra)
         if rc == 2 or failed:

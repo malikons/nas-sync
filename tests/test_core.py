@@ -130,8 +130,8 @@ def test_big_delete_needs_approval(w):
     for i in range(30): put(a / f"m/{i}.txt", str(i), -50)
     w.sync("a", "b"); shutil.rmtree(w.nas / "m")
     st = w.sync("b", expect="approval"); assert st["status"] == "approval" and st["pending_count"] == 30 and len(w.tree(b)) == 33
-    assert w.sync("b", approve=10, expect="approval")["status"] == "approval"
-    st = w.sync("b", approve=30); assert st["status"] == "ok" and len(w.tree(b)) == 3 and not st["pending"]
+    assert st["pending_id"] and c.load_approval(w.pairs["b"], st["pending_id"]) >= {("local", "m"), ("local", "m/0.txt")}
+    st = w.sync("b", approve=st["pending_id"]); assert st["status"] == "ok" and len(w.tree(b)) == 3 and not st["pending"]
     back = c.list_backups(w.pairs["b"]); assert sum(x["path"].startswith("m/") for x in back) == 30
     c.restore_backup(w.pairs["b"], back[0]["file"], back[0]["path"]); w.sync("b")
     # a still has the other 29: it must ask too, not follow b's approval
@@ -147,7 +147,7 @@ def test_wiped_small_share(w):
     assert w.sync("b", expect="approval")["status"] == "approval" and len(w.tree(b)) == 7
     shutil.rmtree(w.nas / "sub dir")
     assert w.sync("b", expect="approval")["pending_count"] == 7
-    w.sync("b", approve=7); assert w.tree(b) == []
+    w.sync("b", approve=w.states["b"]["pending_id"]); assert w.tree(b) == []
 
 
 def test_kept_items_plus_changes_together(w):
@@ -393,3 +393,63 @@ def test_exit_1_without_kept_items_is_not_ok(w):
     fake_plan(w, ["new file ---->            n.txt  ", "", "1 item will be synced, 0 skipped"],
               tail=finish_lines(["Synchronization complete at 12:00:00  (1 item transferred, 0 skipped, 0 failed)"], 1))
     w.sync("a", expect="error")
+
+
+def two_dirs(w):
+    a, b, _ = three(w)
+    for d in ("m", "n"):
+        for i in range(30): put(a / f"{d}/{i}.txt", d + str(i), -50)
+    w.sync("a", "b")
+    return a, b
+
+
+def test_approval_does_not_cover_other_files(w):
+    a, b = two_dirs(w)
+    shutil.rmtree(w.nas / "m"); aid = w.sync("b", expect="approval")["pending_id"]
+    shutil.copytree(a / "m", w.nas / "m"); shutil.rmtree(w.nas / "n")      # m is back, n went instead
+    st = w.sync("b", approve=aid, expect="approval")
+    assert st["pending_id"] != aid and len(w.tree(b / "n")) == 30
+
+
+def test_approval_covers_a_subset(w):
+    a, b = two_dirs(w)
+    shutil.rmtree(w.nas / "m"); shutil.rmtree(w.nas / "n"); aid = w.sync("b", expect="approval")["pending_id"]
+    shutil.copytree(a / "n", w.nas / "n")                                  # n came back: only m goes
+    w.sync("b", approve=aid); assert not (b / "m").exists() and len(w.tree(b / "n")) == 30
+
+
+def test_approval_checks_files_inside_folders(w):
+    w.add("a"); w.use("a"); p = w.pairs["a"]
+    put(Path(p.local) / "m/1.txt", "1"); put(Path(p.local) / "m/2.txt", "2")
+    aid = c.approve_paths(p, "local", ["m"])
+    sets = {"del_local": ["m"], "del_remote": []}
+    assert c.deletions_covered(p, sets, c.load_approval(p, aid))
+    put(Path(p.local) / "m/3.txt", "3")                                    # not reviewed
+    assert not c.deletions_covered(p, sets, c.load_approval(p, aid))
+
+
+def test_approval_has_a_direction(w):
+    w.add("a"); w.use("a"); p = w.pairs["a"]
+    put(Path(p.local) / "x.txt", "1"); put(Path(p.remote) / "x.txt", "1")
+    approved = c.load_approval(p, c.approve_paths(p, "local", ["x.txt"]))
+    assert c.deletions_covered(p, {"del_local": ["x.txt"], "del_remote": []}, approved)
+    assert not c.deletions_covered(p, {"del_local": [], "del_remote": ["x.txt"]}, approved)
+
+
+@pytest.mark.parametrize("bad", ["30", "../../x", "0" * 16])
+def test_unknown_approval_is_refused(w, bad):
+    a, b, _ = three(w)
+    for i in range(30): put(a / f"m/{i}.txt", str(i), -50)
+    w.sync("a", "b"); shutil.rmtree(w.nas / "m")
+    st = w.sync("b", approve=bad, expect=None); assert st["status"] in ("approval", "error") and len(w.tree(b)) == 33
+
+
+def test_cli_approves_by_id(w, capsys):
+    a, b, _ = three(w)
+    for i in range(30): put(a / f"m/{i}.txt", str(i), -50)
+    w.sync("a", "b"); shutil.rmtree(w.nas / "m"); aid = w.sync("b", expect="approval")["pending_id"]
+    from nassync import __main__ as cli
+    w.use("b"); w.mp.setattr(sys, "argv", ["nas-sync", "run", "docs", "--approve", "30"])
+    assert cli.main() == 1 and len(w.tree(b)) == 33
+    w.mp.setattr(sys, "argv", ["nas-sync", "run", "docs", "--approve", aid])
+    assert cli.main() == 0 and len(w.tree(b)) == 3

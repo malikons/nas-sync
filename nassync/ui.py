@@ -844,8 +844,9 @@ class Browse(Sub):
     @work(thread=True, group="act")
     def _delete(self, rels: list[str]) -> None:
         try:
+            aid = core.approve_paths(self.pair, "local", rels)      # what this machine has now, nothing more
             n = core.delete_everywhere(self.pair, rels)
-            core.start_run(self.pair, "--approve", str(core.count_files(self.pair.local, rels)))
+            core.start_run(self.pair, "--approve", aid)
         except (SyncError, OSError) as e:
             self.fail(e)
         else:
@@ -866,9 +867,9 @@ class Browse(Sub):
     @work(thread=True, group="act")
     def _rename(self, rel: str, name: str) -> None:
         try:
-            n = core.count_files(self.pair.local, [rel])
+            aid = core.approve_paths(self.pair, "local", [rel])
             core.rename_everywhere(self.pair, rel, name)
-            core.start_run(self.pair, "--approve", str(n))
+            core.start_run(self.pair, "--approve", aid)
         except (SyncError, OSError) as e:
             self.fail(e)
         else:
@@ -932,6 +933,7 @@ class Review(Sub):
     def load(self, first: bool = False) -> None:
         st = core.read_state(self.pair)
         self.n_delete = st.get("pending_count", 0) if st.get("status") == "approval" else 0
+        self.pending_id = st.get("pending_id") if self.n_delete else None     # exactly the list shown here
         pend = st.get("pending", []) if self.n_delete else []
         path = lambda i: (show(i["path"]),)
         self.query_one("#delete-lead", Static).update(
@@ -943,6 +945,7 @@ class Review(Sub):
             ["File or folder"], [{"path": p} for p in [*st.get("failed", []), *st.get("stuck", [])]], path)
         for b in ("#putback", "#approve"):
             self.query_one(b, Button).disabled = not pend
+        self.query_one("#approve", Button).disabled = not (pend and self.pending_id)
         for b in ("#bring", "#everywhere"):
             self.query_one(b, Button).disabled = not st.get("kept")
         self._conflicts(first, bool(pend), bool(st.get("kept")))
@@ -966,9 +969,9 @@ class Review(Sub):
     @work(thread=True, group="act")
     def act(self, text: str, fn, sync: tuple | None = ()) -> None:
         try:
-            fn()
+            more = fn()
             if sync is not None:
-                core.start_run(self.pair, *sync)
+                core.start_run(self.pair, *sync, *(more if isinstance(more, tuple) else ()))
         except (SyncError, OSError) as e:
             self.fail(e)
         else:
@@ -984,17 +987,24 @@ class Review(Sub):
             rels = core.read_state(p).get("pending", [])
             self.act("Putting the files back on the NAS.", lambda: core.put_back_on_nas(p, rels))
         elif b == "approve":
+            aid = self.pending_id       # the list on screen: deletions that weren't shown here stay blocked
+
             def go(yes: bool | None) -> None:
                 if yes:
-                    self.act("Approved. Removing them here.", lambda: None, ("--approve", str(self.n_delete)))
+                    self.act("Approved. Removing them here.", lambda: None, ("--approve", aid))
             self.app.push_screen(Ask(f"Remove {plural(self.n_delete, 'file')} from this computer?",
                                      "They're already gone from the NAS. " + (f"This computer keeps the last {p.versions} versions of "
                                      "each one under Recover." if p.versions else "This folder keeps no old versions, so you can't undo this."),
                                      "Remove them", danger=True), go)
         elif b in ("keepcur", "usecopy") and pick("#conflicts"):
             got = pick("#conflicts")
-            self.act(f"Settled {plural(len(got), 'conflict')}.",
-                     lambda: [core.settle_conflict(p, i, b == "usecopy") for i in got], ("--approve", str(len(got))))
+
+            def settle() -> tuple:
+                aid = core.approve_paths(p, "local", [i["path"] for i in got])
+                for i in got:
+                    core.settle_conflict(p, i, b == "usecopy")
+                return ("--approve", aid)
+            self.act(f"Settled {plural(len(got), 'conflict')}.", settle)
         elif b == "bring" and pick("#kept"):
             got = pick("#kept")
             self.act("Copied back to this computer.", lambda: [core.bring_back(p, i["path"]) for i in got])
