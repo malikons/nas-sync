@@ -24,10 +24,15 @@ class World:
         c.save_pairs([p])
         return Path(p.local)
 
-    def sync(self, *ms, **kw):
+    def sync(self, *ms, expect="ok", **kw):
+        """Sync each machine in turn. Every one must end in `expect` (None: don't check).
+        Returns the last state; all of them are in self.states."""
+        self.states = {}
         for m in ms:
             self.use(m)
-            st = c.run(self.pairs[m], **kw)
+            st = self.states[m] = c.run(self.pairs[m], **kw)
+            if expect is not None:
+                assert st.get("status") == expect, f"{m}: {st.get('status')}: {st.get('message')}"
         return st
 
     def tree(self, root):
@@ -115,20 +120,22 @@ def test_conflict(w, use_copy):
 def test_offline_wiped_and_wrong_folder(w):
     a, b, _ = three(w)
     w.nas.rename(w.nas.with_name("gone"))
-    assert w.sync("a")["status"] == "offline" and len(w.tree(a)) == 3
-    w.nas.mkdir(); assert w.sync("a")["status"] == "offline"
-    c._write_marker(str(w.nas), "other"); assert w.sync("a")["status"] == "error" and len(w.tree(a)) == 3
+    assert w.sync("a", expect="offline")["status"] == "offline" and len(w.tree(a)) == 3
+    w.nas.mkdir(); assert w.sync("a", expect="offline")["status"] == "offline"
+    c._write_marker(str(w.nas), "other"); assert w.sync("a", expect="error")["status"] == "error" and len(w.tree(a)) == 3
 
 
 def test_big_delete_needs_approval(w):
     a, b, _ = three(w)
     for i in range(30): put(a / f"m/{i}.txt", str(i), -50)
     w.sync("a", "b"); shutil.rmtree(w.nas / "m")
-    st = w.sync("b"); assert st["status"] == "approval" and st["pending_count"] == 30 and len(w.tree(b)) == 33
-    assert w.sync("b", approve=10)["status"] == "approval"
+    st = w.sync("b", expect="approval"); assert st["status"] == "approval" and st["pending_count"] == 30 and len(w.tree(b)) == 33
+    assert w.sync("b", approve=10, expect="approval")["status"] == "approval"
     st = w.sync("b", approve=30); assert st["status"] == "ok" and len(w.tree(b)) == 3 and not st["pending"]
     back = c.list_backups(w.pairs["b"]); assert sum(x["path"].startswith("m/") for x in back) == 30
-    c.restore_backup(w.pairs["b"], back[0]["file"], back[0]["path"]); w.sync("b", "a")
+    c.restore_backup(w.pairs["b"], back[0]["file"], back[0]["path"]); w.sync("b")
+    # a still has the other 29: it must ask too, not follow b's approval
+    assert w.sync("a", expect="approval")["pending_count"] == 29
     assert back[0]["path"] in w.tree(w.nas)
 
 
@@ -137,7 +144,7 @@ def test_wiped_small_share(w):
     for i in range(4): put(a / f"{i}.txt", "x", -50)
     w.sync("a", "b")
     for p in w.tree(w.nas): (w.nas / p).unlink()
-    assert w.sync("b")["status"] == "approval" and len(w.tree(b)) == 7
+    assert w.sync("b", expect="approval")["status"] == "approval" and len(w.tree(b)) == 7
 
 
 def test_kept_items_plus_changes_together(w):
@@ -159,7 +166,7 @@ def test_mirror_mode_and_its_guard(w):
     for i in range(9): put(a / f"{i}.txt", "x", -50)
     w.sync("a", "b"); (a / "1.txt").unlink(); w.sync("a", "b"); assert "1.txt" not in w.tree(b)
     for i in range(2, 9): (a / f"{i}.txt").unlink()
-    assert w.sync("a")["status"] == "approval" and len(w.tree(w.nas)) == 8
+    assert w.sync("a", expect="approval")["status"] == "approval" and len(w.tree(w.nas)) == 8
 
 
 def test_same_size_quick_edit_found_by_full_check(w):
@@ -205,16 +212,20 @@ def test_mount_script(tmp_path):
         with pytest.raises(c.SyncError): c.mount_script(*bad)
 
 
-def test_units(w):
+def test_units(w, host_guard):
     w.add("a"); p = w.pairs["a"]; p.name = "50% off"; c.apply_schedule(p)
     s = (c.units_dir() / "nas-sync-docs.service").read_text(); assert "50%% off" in s and '"run" "docs"' in s
     c.remove_schedule(p); assert not list(c.units_dir().glob("nas-sync-docs*"))
+    assert host_guard.calls("systemctl") == [
+        "systemctl --user show-environment", "systemctl --user daemon-reload",
+        "systemctl --user enable nas-sync-docs.timer", "systemctl --user restart nas-sync-docs.timer",
+        "systemctl --user disable --now nas-sync-docs.timer", "systemctl --user daemon-reload"]
 
 
 def test_put_back_on_nas(w):
     a, b, _ = three(w)
     for i in range(30): put(a / f"m/{i}.txt", str(i), -50)
-    w.sync("a", "b"); shutil.rmtree(w.nas / "m"); st = w.sync("b")
+    w.sync("a", "b"); shutil.rmtree(w.nas / "m"); st = w.sync("b", expect="approval")
     c.put_back_on_nas(w.pairs["b"], st["pending"])
     assert w.sync("b")["status"] == "ok" and w.sync("a")["status"] == "ok" and len(w.tree(a)) == len(w.tree(b)) == 33
 
@@ -234,7 +245,7 @@ def fake_unison(w, body):
 def test_unknown_question_stops(w):
     w.add("a"); w.mp.setattr(c, "QUESTION_WAIT", 1)
     fake_unison(w, "printf 'Shall I launch it? [yes/no] '; exec sleep 60")
-    t = time.time(); st = w.sync("a")
+    t = time.time(); st = w.sync("a", expect="error")
     assert st["status"] == "error" and "Shall I launch it?" in st["message"] and time.time() - t < 12
 
 
@@ -242,4 +253,12 @@ def test_stop_a_stuck_sync(w):
     import threading
     w.add("a"); fake_unison(w, "echo hello; exec sleep 60")
     threading.Timer(1.5, lambda: os.kill(os.getpid(), signal.SIGTERM)).start()
-    t = time.time(); assert w.sync("a")["status"] == "stopped" and time.time() - t < 8
+    t = time.time(); assert w.sync("a", expect="stopped")["status"] == "stopped" and time.time() - t < 8
+
+
+def test_sync_checks_every_machine(w):
+    a, b, _ = three(w)
+    (b).rename(b.with_name("moved"))          # b now fails; a is fine
+    with pytest.raises(AssertionError, match="b: "):
+        w.sync("b", "a")
+    assert w.sync("b", expect="error")["status"] == "error"
