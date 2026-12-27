@@ -134,10 +134,16 @@ class Pair:
     versions: int = 5           # old versions kept on this machine (0 = none)
     notify: bool = True
     ignore: list = field(default_factory=lambda: list(DEFAULT_IGNORE))
+    generation: str = ""        # new for every pairing; "" for folders set up before generations existed
 
     @property
     def dir(self) -> Path:
         return data_dir() / "folders" / self.id
+
+    @property
+    def engine_dir(self) -> Path:
+        """Unison's history for this pairing only. A new pairing never sees an older one's history."""
+        return self.dir / (f"unison-{self.generation}" if self.generation else "unison")
 
     @property
     def backups(self) -> Path:
@@ -460,17 +466,24 @@ def connect(pair: Pair) -> Pair:
         raise SyncError(f"Can't write to {e.filename or 'the folder'}: {e.strerror}. "
                         "Check that the NAS is mounted and that you may write there.")
     pair.share_id = share
+    pair.generation = uuid.uuid4().hex[:12]     # a fresh history: the first sync only adds
     return pair
 
 
 @locked
 def reset(pair: Pair) -> None:
-    """Forget the sync history, so the next sync only adds and never deletes."""
-    shutil.rmtree(pair.dir / "unison", ignore_errors=True)
-    try:
-        Path(pair.local, MARKER).unlink(missing_ok=True)
-    except OSError:
-        pass
+    """Forget the sync history, so the next sync only adds and never deletes. The old history is set
+    aside under retired/, not deleted; if that fails nothing changes and SyncError says why."""
+    old = pair.engine_dir
+    if old.exists():
+        dst = pair.dir / "retired" / f"{old.name}-{datetime.now():%Y%m%d-%H%M%S}-{uuid.uuid4().hex[:4]}"
+        try:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            os.rename(old, dst)
+        except OSError as e:
+            raise SyncError(f"Couldn't set aside the old sync history in {pair.dir} ({e.strerror}). "
+                            "Nothing was changed.")
+    pair.generation = uuid.uuid4().hex[:12]
 
 
 def walk_files(root: str, skip: tuple = (TRASH,)) -> dict[str, tuple[int, int]]:
@@ -614,7 +627,7 @@ def _log(pair: Pair, text: str) -> None:
 
 # ---------------------------------------------------------------- Unison
 def write_profile(pair: Pair) -> Path:
-    home = pair.dir / "unison"
+    home = pair.engine_dir
     lines = [f"root = {pair.local}", f"root = {pair.remote}", "auto = true", "prefer = newer",
              "copyonconflict = true", "confirmbigdel = true", f"mountpoint = {MARKER}",
              "times = true", "perms = 0", "dontchmod = true", "ignorelocks = false",
@@ -850,6 +863,10 @@ def run(pair: Pair, approve: str | None = None, preview: bool = False, full: boo
 
 def _run(pair: Pair, approve: str | None, preview: bool, full: bool, manual: bool) -> dict:
     before = read_state(pair)
+    if before.get("generation", "") != pair.generation:
+        # A new pairing: lists and approvals from an earlier one say nothing about this one
+        before = write_state(pair, generation=pair.generation, pending=[], pending_sides=[], pending_count=0,
+                             pending_id=None, preview=None, kept=[], stuck=[])
     started = time.time()
     child: list[subprocess.Popen] = []
     buf = ""

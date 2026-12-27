@@ -1,5 +1,5 @@
 """End-to-end tests of the engine with real Unison: one NAS folder, several machines."""
-import os, shutil, sys, time, signal, subprocess
+import json, os, shutil, sys, time, signal, subprocess
 from pathlib import Path
 import pytest
 sys.path.insert(0, str(Path(__file__).parents[1]))
@@ -627,3 +627,51 @@ def test_lock_holds_across_threads(w):
     finally:
         done.set(); t.join()
     assert "one.txt" in w.tree(w.nas)
+
+
+def test_readding_a_folder_starts_fresh(w):
+    """Stop syncing, change the NAS while unpaired, add the same folder again: the first sync only adds."""
+    a = w.add("a")
+    for i in range(10): put(a / f"{i}.txt", "x", -50)
+    w.sync("a"); p = w.pairs["a"]
+    c.remove_schedule(p); c.save_pairs([])                      # what "Stop syncing" does
+    for i in range(3): (w.nas / f"{i}.txt").unlink()            # changed while not paired
+    a = w.add("a"); assert w.pairs["a"].id == p.id               # same name, same id, same folders
+    w.sync("a"); assert len(w.tree(a)) == 10 and len(w.tree(w.nas)) == 10
+
+
+def test_each_pairing_has_its_own_history(w):
+    w.add("a"); first = w.pairs["a"].generation
+    w.add("a"); assert w.pairs["a"].generation and w.pairs["a"].generation != first
+
+
+def test_reset_fails_loudly_and_keeps_the_marker(w):
+    a, *_ = three(w); w.use("a"); p = w.pairs["a"]
+    os.chmod(p.dir, 0o500)
+    try:
+        with pytest.raises(c.SyncError):
+            c.reset(p)
+    finally:
+        os.chmod(p.dir, 0o755)
+    assert (a / c.MARKER).exists() and c.read_marker(str(a)) == p.share_id
+
+
+def test_reconnect_starts_fresh_and_keeps_the_old_history(w):
+    a = w.add("a")
+    for i in range(10): put(a / f"{i}.txt", "x", -50)
+    w.sync("a"); w.use("a"); p = w.pairs["a"]; old = p.generation
+    for i in range(3): (w.nas / f"{i}.txt").unlink()
+    c.reset(p); c.connect(p); c.save_pairs([p])                 # what Reconnect does
+    assert p.generation != old and (p.dir / "retired").is_dir()
+    w.sync("a"); assert len(w.tree(a)) == 10 and len(w.tree(w.nas)) == 10
+
+
+def test_folders_saved_before_generations_keep_their_history(w):
+    a = w.add("a"); w.use("a"); p = w.pairs["a"]
+    raw = json.loads((c.config_dir() / "config.json").read_text())
+    for f in raw["folders"]: f.pop("generation", None)
+    (c.config_dir() / "config.json").write_text(json.dumps(raw))
+    p = w.pairs["a"] = c.load_pairs()[0]; assert p.generation == ""
+    put(a / "x.txt", "x", -50); w.sync("a")
+    assert (p.dir / "unison").is_dir()                          # the history it always used
+    (a / "x.txt").unlink(); assert w.sync("a")["kept"] == ["x.txt"]
