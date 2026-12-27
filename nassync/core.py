@@ -14,9 +14,12 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, fields
+from functools import wraps
 from datetime import datetime
 from pathlib import Path
 
@@ -33,6 +36,58 @@ CONFLICT_RE = re.compile(r" ?\(conflict_on_[^)]*\)")
 
 class SyncError(Exception):
     """A problem the person can act on; the message is shown as it is."""
+
+
+class Busy(SyncError):
+    """Another sync or change of the same pair is running."""
+
+
+_held: dict[str, list] = {}        # pair folder -> [thread id, depth] for locks this process holds
+_held_guard = threading.Lock()
+
+
+@contextmanager
+def pair_lock(pair: Pair, reentrant: bool = True):
+    """One sync or change of a pair at a time, across processes and threads. The thread that holds it
+    may take it again if reentrant. Raises Busy if anything else holds it."""
+    key, me = str(pair.dir), threading.get_ident()
+    with _held_guard:
+        mine = _held.get(key)
+        if mine and mine[0] == me:
+            if not reentrant:
+                raise Busy("This folder is busy: a change is running. Try again when it has finished.")
+            mine[1] += 1
+    if mine and mine[0] == me:
+        try:
+            yield
+        finally:
+            with _held_guard:
+                mine[1] -= 1
+        return
+    pair.dir.mkdir(parents=True, exist_ok=True)
+    f = open(pair.dir / "lock", "a")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        f.close()
+        raise Busy("This folder is busy: a sync or another change is running. Try again when it has finished.")
+    with _held_guard:
+        _held[key] = [me, 1]
+    try:
+        yield
+    finally:
+        with _held_guard:
+            _held.pop(key, None)
+        f.close()
+
+
+def locked(fn):
+    """Run a function that changes a pair's folders only while holding that pair's lock."""
+    @wraps(fn)
+    def inner(pair: Pair, *a, **kw):
+        with pair_lock(pair):
+            return fn(pair, *a, **kw)
+    return inner
 
 
 # ---------------------------------------------------------------- locations
@@ -408,10 +463,9 @@ def connect(pair: Pair) -> Pair:
     return pair
 
 
+@locked
 def reset(pair: Pair) -> None:
     """Forget the sync history, so the next sync only adds and never deletes."""
-    if is_running(pair):
-        raise SyncError("A sync is running. Stop it first.")
     shutil.rmtree(pair.dir / "unison", ignore_errors=True)
     try:
         Path(pair.local, MARKER).unlink(missing_ok=True)
@@ -783,13 +837,18 @@ def run(pair: Pair, approve: str | None = None, preview: bool = False, full: boo
 
     approve: the id of a stored list of deletions (see save_approval). Deletions that need approval
     go ahead only if every one of them is in that list."""
-    pair.dir.mkdir(parents=True, exist_ok=True)
-    lock = open(pair.dir / "lock", "a")
+    lock = pair_lock(pair, reentrant=False)     # never sync in the middle of a change
     try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
+        lock.__enter__()
+    except Busy:
         return {**read_state(pair), "busy": True}
+    try:
+        return _run(pair, approve, preview, full, manual)
+    finally:
+        lock.__exit__(None, None, None)
 
+
+def _run(pair: Pair, approve: str | None, preview: bool, full: bool, manual: bool) -> dict:
     before = read_state(pair)
     started = time.time()
     child: list[subprocess.Popen] = []
@@ -999,7 +1058,6 @@ def run(pair: Pair, approve: str | None = None, preview: bool = False, full: boo
                     p.wait(10)
                 except (OSError, subprocess.TimeoutExpired):
                     p.kill()
-        lock.close()
 
 
 def start_run(pair: Pair, *flags: str) -> None:
@@ -1063,6 +1121,7 @@ def list_dir(pair: Pair, rel: str) -> list[dict]:
     return sorted(out, key=lambda x: (not x["dir"], x["name"].lower()))
 
 
+@locked
 def delete_everywhere(pair: Pair, rels: list[str]) -> int:
     """Move items to the NAS trash. The next sync removes them from every machine."""
     need_both(pair)
@@ -1079,6 +1138,7 @@ def delete_everywhere(pair: Pair, rels: list[str]) -> int:
     return n
 
 
+@locked
 def rename_everywhere(pair: Pair, rel: str, new_name: str) -> str:
     need_both(pair)
     new_name = new_name.strip()
@@ -1113,6 +1173,7 @@ def _copy(src: Path, dst: Path) -> None:
             os.unlink(tmp)
 
 
+@locked
 def bring_back(pair: Pair, rel: str) -> None:
     """Copy something that exists only on the NAS back to this machine."""
     need_both(pair)
@@ -1122,6 +1183,7 @@ def bring_back(pair: Pair, rel: str) -> None:
     _copy(src, _safe(pair.local, rel))
 
 
+@locked
 def recover_pending(pair: Pair, aid: str) -> int:
     """Undo every deletion in a stored list, each in its own direction: what vanished from the NAS is
     copied back there from this machine, what vanished here is copied back here from the NAS.
@@ -1161,6 +1223,7 @@ def _prune(path: Path, stop: Path) -> None:
         path = path.parent
 
 
+@locked
 def restore_trash(pair: Pair, batch: str, rel: str) -> None:
     need_both(pair)
     root = Path(pair.remote, TRASH)
@@ -1174,6 +1237,7 @@ def restore_trash(pair: Pair, batch: str, rel: str) -> None:
     _prune(src.parent, root)
 
 
+@locked
 def empty_trash(pair: Pair) -> None:
     need_nas(pair)
     root = Path(pair.remote, TRASH)
@@ -1194,6 +1258,7 @@ def list_backups(pair: Pair) -> list[dict]:
     return sorted(out, key=lambda x: (x["path"].lower(), -x["mtime"]))
 
 
+@locked
 def restore_backup(pair: Pair, file: str, orig: str) -> str:
     """Put an old version back. Never overwrites: a file in the way gets a new name beside it."""
     need_local(pair)
@@ -1220,6 +1285,7 @@ def list_conflicts(pair: Pair) -> list[dict]:
     return sorted(out, key=lambda x: x["path"])
 
 
+@locked
 def settle_conflict(pair: Pair, item: dict, use_copy: bool) -> None:
     """Keep one of the two versions. The other goes to the NAS trash or the local backups."""
     need_both(pair)

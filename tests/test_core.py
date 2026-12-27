@@ -582,3 +582,48 @@ def test_replaced_local_folder_is_never_written(w):
         with pytest.raises(c.SyncError, match="isn't the one"):
             ops[name]()
     assert snapshot(w.nas, a) == before
+
+
+READS = {"list_dir", "list_trash"}
+
+
+def test_changes_wait_for_a_running_sync(w):
+    import fcntl
+    p, a, ops = mutations(w)
+    before = snapshot(w.nas, a)
+    with open(p.dir / "lock", "a") as f:                  # what a running sync holds
+        fcntl.flock(f, fcntl.LOCK_EX)
+        for name, op in ops.items():
+            if name in READS:
+                op()                                        # reading is fine
+                continue
+            with pytest.raises(c.SyncError, match="busy"):
+                op()
+        with pytest.raises(c.SyncError, match="busy"):
+            c.reset(p)
+        assert snapshot(w.nas, a) == before and (Path(p.local) / c.MARKER).exists()
+
+
+def test_a_sync_waits_for_a_change(w):
+    a, *_ = three(w); w.use("a"); p = w.pairs["a"]
+    with c.pair_lock(p):
+        assert c.run(p).get("busy")
+    assert w.sync("a")["status"] == "ok"
+
+
+def test_lock_holds_across_threads(w):
+    import threading
+    a, *_ = three(w); w.use("a"); p = w.pairs["a"]
+    held, done = threading.Event(), threading.Event()
+
+    def worker():
+        with c.pair_lock(p):
+            held.set(); done.wait(10)
+    t = threading.Thread(target=worker); t.start(); held.wait(10)
+    try:
+        with pytest.raises(c.Busy):
+            c.delete_everywhere(p, ["one.txt"])
+        assert c.run(p).get("busy")
+    finally:
+        done.set(); t.join()
+    assert "one.txt" in w.tree(w.nas)
