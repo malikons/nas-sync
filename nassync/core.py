@@ -1029,8 +1029,23 @@ def _safe(root: str, rel: str) -> Path:
 
 
 def need_nas(pair: Pair) -> None:
+    """The NAS folder answers and is the one this pair was set up with."""
     if not probe(os.path.join(pair.remote, MARKER)):
         raise SyncError("The NAS folder can't be reached right now.")
+    if not pair.share_id or read_marker(pair.remote) != pair.share_id:
+        raise SyncError(f"The NAS folder {pair.remote} isn't the one this was set up with. Nothing was changed.")
+
+
+def need_local(pair: Pair) -> None:
+    """The local folder is the one this pair was set up with."""
+    if not pair.share_id or read_marker(pair.local) != pair.share_id:
+        raise SyncError(f"The local folder {pair.local} isn't the one this was set up with. Nothing was changed. "
+                        "Restore it, or reconnect it under Settings.")
+
+
+def need_both(pair: Pair) -> None:
+    need_nas(pair)
+    need_local(pair)
 
 
 def list_dir(pair: Pair, rel: str) -> list[dict]:
@@ -1050,7 +1065,7 @@ def list_dir(pair: Pair, rel: str) -> list[dict]:
 
 def delete_everywhere(pair: Pair, rels: list[str]) -> int:
     """Move items to the NAS trash. The next sync removes them from every machine."""
-    need_nas(pair)
+    need_both(pair)
     stamp = f"{datetime.now():%Y-%m-%d_%H%M%S}_{re.sub(r'[^A-Za-z0-9-]', '', socket.gethostname()) or 'machine'}"
     n = 0
     for rel in rels:
@@ -1065,7 +1080,7 @@ def delete_everywhere(pair: Pair, rels: list[str]) -> int:
 
 
 def rename_everywhere(pair: Pair, rel: str, new_name: str) -> str:
-    need_nas(pair)
+    need_both(pair)
     new_name = new_name.strip()
     if not new_name or "/" in new_name or new_name in (".", "..", MARKER, TRASH):
         raise SyncError("Enter a plain name, without slashes.")
@@ -1100,7 +1115,7 @@ def _copy(src: Path, dst: Path) -> None:
 
 def bring_back(pair: Pair, rel: str) -> None:
     """Copy something that exists only on the NAS back to this machine."""
-    need_nas(pair)
+    need_both(pair)
     src = _safe(pair.remote, rel)
     if not os.path.lexists(src):
         raise SyncError("It's no longer on the NAS.")
@@ -1111,7 +1126,7 @@ def recover_pending(pair: Pair, aid: str) -> int:
     """Undo every deletion in a stored list, each in its own direction: what vanished from the NAS is
     copied back there from this machine, what vanished here is copied back here from the NAS.
     Uses the whole list, never the shortened one shown on screen. Returns how many items were put back."""
-    need_nas(pair)
+    need_both(pair)
     n = 0
     for it in load_manifest(pair, aid):
         rel = it["path"]
@@ -1147,7 +1162,7 @@ def _prune(path: Path, stop: Path) -> None:
 
 
 def restore_trash(pair: Pair, batch: str, rel: str) -> None:
-    need_nas(pair)
+    need_both(pair)
     root = Path(pair.remote, TRASH)
     src = _safe(str(_safe(str(root), batch)), rel)
     dst = _safe(pair.remote, rel)
@@ -1181,6 +1196,7 @@ def list_backups(pair: Pair) -> list[dict]:
 
 def restore_backup(pair: Pair, file: str, orig: str) -> str:
     """Put an old version back. Never overwrites: a file in the way gets a new name beside it."""
+    need_local(pair)
     src = _safe(str(pair.backups), file)
     dst = _safe(pair.local, orig)
     if os.path.lexists(dst):
@@ -1206,7 +1222,7 @@ def list_conflicts(pair: Pair) -> list[dict]:
 
 def settle_conflict(pair: Pair, item: dict, use_copy: bool) -> None:
     """Keep one of the two versions. The other goes to the NAS trash or the local backups."""
-    need_nas(pair)
+    need_both(pair)
     copy, orig = _safe(pair.local, item["path"]), _safe(pair.local, item["orig"])
     if use_copy:
         if orig.exists():

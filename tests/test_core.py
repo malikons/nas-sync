@@ -519,3 +519,66 @@ def test_unreadable_folder_is_not_guessed(tmp_path):
             c.files_under(str(tmp_path), "locked")
     finally:
         (tmp_path / "locked").chmod(0o755)
+
+
+def snapshot(*roots):
+    out = {}
+    for r in roots:
+        for base, dirs, files in os.walk(r):
+            for f in files:
+                p = os.path.join(base, f); out[p] = Path(p).read_bytes()
+            for d in dirs:
+                out[os.path.join(base, d)] = None
+    return out
+
+
+def mutations(w):
+    """Every public action that reads or writes the folders outside a sync, ready to call."""
+    a, b, _ = three(w); w.use("a"); p = w.pairs["a"]
+    c.delete_everywhere(p, ["three.txt"]); w.sync("a")
+    trash = c.list_trash(p)[0]
+    (a / "one.txt").unlink()
+    put(a / "two (conflict_on_x).txt", "copy")
+    put(Path(p.backups) / ".bak.1.one.txt", "old")
+    aid = c.approve_paths(p, "local", ["sub dir"])
+    return p, a, {
+        "list_dir": lambda: c.list_dir(p, ""),
+        "delete_everywhere": lambda: c.delete_everywhere(p, ["sub dir"]),
+        "rename_everywhere": lambda: c.rename_everywhere(p, "sub dir", "renamed"),
+        "bring_back": lambda: c.bring_back(p, "one.txt"),
+        "recover_pending": lambda: c.recover_pending(p, aid),
+        "list_trash": lambda: c.list_trash(p),
+        "restore_trash": lambda: c.restore_trash(p, trash["batch"], trash["path"]),
+        "empty_trash": lambda: c.empty_trash(p),
+        "settle_conflict": lambda: c.settle_conflict(p, {"path": "two (conflict_on_x).txt", "orig": "two.txt"}, True),
+        "restore_backup": lambda: c.restore_backup(p, ".bak.1.one.txt", "one.txt"),
+    }
+
+
+NAS_ONLY = {"restore_backup"}          # works on this machine only
+
+
+@pytest.mark.parametrize("marker", ["other", "garbage"])
+def test_wrong_nas_share_is_never_touched(w, marker):
+    p, a, ops = mutations(w)
+    m = w.nas / c.MARKER
+    if marker == "garbage": m.write_text("{not json")
+    else: c._write_marker(str(w.nas), "someone-else")
+    before = snapshot(w.nas, a)
+    for name, op in ops.items():
+        if name in NAS_ONLY:
+            continue
+        with pytest.raises(c.SyncError, match="isn't the one"):
+            op()
+    assert snapshot(w.nas, a) == before
+
+
+def test_replaced_local_folder_is_never_written(w):
+    p, a, ops = mutations(w)
+    c._write_marker(p.local, "someone-else")
+    before = snapshot(w.nas, a)
+    for name in ("bring_back", "recover_pending", "settle_conflict", "restore_backup", "delete_everywhere",
+                 "rename_everywhere", "restore_trash"):
+        with pytest.raises(c.SyncError, match="isn't the one"):
+            ops[name]()
+    assert snapshot(w.nas, a) == before
