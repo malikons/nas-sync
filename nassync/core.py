@@ -714,20 +714,33 @@ def run(pair: Pair, approve: int = 0, preview: bool = False, full: bool = False,
         _log(pair, f"\n=== {datetime.now():%Y-%m-%d %H:%M:%S} exit {rc}\n{tidy.strip()}\n")
 
         failed = re.findall(r"^\s*failed: (.*)$", buf, re.M)
+        skipped = re.findall(r"^\s*skipped: (.*)$", buf, re.M)
         fatal = re.search(r"Fatal error:? ?(.*(?:\n(?!\s*$).*){0,3})", buf)
-        if rc >= 3 or (rc and fatal):
-            why = " ".join(fatal.group(1).split()) if fatal else f"Unison stopped with code {rc}."
-            return finish("error", why, **stats)
+        # Only exit 0 is a good sync. Output text only adds detail to a failure, it never excuses one.
+        if rc < 0:
+            return finish("error", f"Unison was stopped by signal {-rc}. The sync may be incomplete; "
+                                   "the next one carries on.", **stats)
+        if rc >= 3 or rc not in (0, 1, 2):
+            why = " ".join(fatal.group(1).split()) if fatal else ""
+            return finish("error", f"Unison stopped with code {rc}. {why}".strip(), **stats)
         done = {k: len(sets[k]) for k in ("up", "down", "del_local", "del_remote", "conflicts")}
         if plan and (any(done.values()) or failed):
             _add_history(pair, {"time": started, "seconds": round(time.time() - started, 1), **done,
                                 "failed": failed[:100], "items": {k: sets[k][:200] for k in done}})
-        extra = dict(failed=failed, last_ok=time.time() if not failed else before.get("last_ok"),
+        good = rc == 0 and not failed and not fatal
+        extra = dict(failed=failed, last_ok=time.time() if good else before.get("last_ok"),
                      pending=[], pending_count=0, last=done, preview=None, **stats)
-        if failed:
-            return finish("error", f"{len(failed)} item(s) couldn't be synced. They're tried again next time; "
+        if good:
+            return finish("ok", "", **extra)
+        if rc == 2 or failed:
+            n = f"{len(failed)} item(s)" if failed else "Some items"
+            return finish("error", f"{n} couldn't be synced. They're tried again next time; "
                                    "see the log for the reasons.", **extra)
-        return finish("ok", "", **extra)
+        if rc == 1:
+            n = f"{len(skipped)} item(s)" if skipped else "Some items"
+            return finish("error", f"Unison skipped {n}. They're tried again next time; "
+                                   "see the log for the reasons.", **extra)
+        return finish("error", " ".join(fatal.group(1).split()) if fatal else "Unison reported a problem.", **extra)
     except _Stopped:
         return finish("stopped", "You stopped this sync. The next one carries on.")
     except SyncError as e:

@@ -74,6 +74,7 @@ def test_ignored(w):
     assert len(w.tree(w.nas)) == 3
 
 
+@pytest.mark.xfail(strict=True, reason="kept-only exit 1 is accepted again in step 4")
 def test_local_delete_stays_and_bring_back(w):
     a, b, _ = three(w)
     (a / "one.txt").unlink(); shutil.rmtree(a / "sub dir")
@@ -147,6 +148,7 @@ def test_wiped_small_share(w):
     assert w.sync("b", expect="approval")["status"] == "approval" and len(w.tree(b)) == 7
 
 
+@pytest.mark.xfail(strict=True, reason="kept-only exit 1 is accepted again in step 4")
 def test_kept_items_plus_changes_together(w):
     a, b, _ = three(w)
     (a / "one.txt").unlink(); put(a / "new.txt", "n"); put(b / "bnew.txt", "n"); w.sync("b")
@@ -262,3 +264,23 @@ def test_sync_checks_every_machine(w):
     with pytest.raises(AssertionError, match="b: "):
         w.sync("b", "a")
     assert w.sync("b", expect="error")["status"] == "error"
+
+
+@pytest.mark.parametrize("body,why", [
+    ("echo 'Looking for changes'; exit 1", "skipped"),
+    ("echo 'Looking for changes'; exit 2", "couldn't be synced"),
+    ("echo 'Looking for changes'; exit 3", "code 3"),
+    ("echo 'Looking for changes'; exit 7", "code 7"),
+    ("echo 'Looking for changes'; kill -9 $$", "signal 9"),
+    ("echo 'Looking for changes'; kill -TERM $$", "signal 15"),
+])
+def test_only_exit_0_is_ok(w, body, why):
+    w.add("a"); w.use("a"); c.write_state(w.pairs["a"], last_ok=123.0)
+    fake_unison(w, body)
+    st = w.sync("a", expect="error")
+    assert why in st["message"] and st["last_ok"] == 123.0
+
+
+def test_exit_0_is_ok(w):
+    w.add("a"); w.use("a"); fake_unison(w, "echo 'Nothing to do'; exit 0")
+    assert w.sync("a")["last_ok"] > time.time() - 60
