@@ -511,7 +511,7 @@ def _log(pair: Pair, text: str) -> None:
 def write_profile(pair: Pair) -> Path:
     home = pair.dir / "unison"
     lines = [f"root = {pair.local}", f"root = {pair.remote}", "auto = true", "prefer = newer",
-             "copyonconflict = true", "confirmbigdel = false", f"mountpoint = {MARKER}",
+             "copyonconflict = true", "confirmbigdel = true", f"mountpoint = {MARKER}",
              "times = true", "perms = 0", "dontchmod = true", "ignorelocks = false",
              f"ignore = Path {MARKER}", f"ignore = Path {TRASH}",
              f"ignore = Name .{APP}-part-*", f"ignore = Name .{APP}-test-*"]
@@ -532,21 +532,75 @@ ACTIONS = ("<=?=>", "<-?->", "<-M->", "====>", "<====", "---->", "<----")
 ACTION_RE = re.compile("|".join(re.escape(a) for a in ACTIONS))
 
 
+STATUSES = {"", "new file", "file", "changed", "props", "deleted", "new dir", "dir", "new link", "link", "error"}
+BIGDEL_Q = "Do you really want to proceed? [] "
+PROCEED_Q = "Proceed with propagating updates? [] "
+SUMMARY_RE = re.compile(r"^(\d+) items? will be synced, (\d+) skipped$")
+BYTES_RE = re.compile(r"^\S+ \S*B to be synced from .+ to .+$")
+
+
+class PlanError(SyncError):
+    def __init__(self, why: str):
+        super().__init__(f"Unison's list of changes couldn't be read ({why}). Nothing was changed.")
+
+
+def _plan_item(seg: str, ends_line: bool) -> dict | None:
+    m = ACTION_RE.search(seg)
+    if not m or m.start() > 14:
+        return None
+    local, rest = seg[:m.start()].strip(), seg[m.end():]
+    if len(rest) < 13 or rest[0] != " " or rest[9:12] != "   ":
+        return None
+    remote, path = rest[1:9].strip(), rest[12:]
+    if ends_line and path.endswith("  "):
+        path = path[:-2]
+    if local not in STATUSES or remote not in STATUSES or not path.strip():
+        return None
+    return {"path": path, "action": m.group(), "local": local, "remote": remote}
+
+
 def parse_plan(text: str) -> list[dict]:
-    """Read the change list that Unison prints before it changes anything."""
+    """Read the change list that Unison prints before it changes anything.
+
+    Fails closed: any line that isn't a known part of the list raises PlanError, and so does a list
+    whose length differs from Unison's own count."""
+    start = max(text.rfind("Reconciling changes"), text.rfind(BIGDEL_Q))
+    if start < 0:
+        raise PlanError("it has no start")
+    nl = text.find("\n", start)
+    body = text[nl + 1:] if nl >= 0 else ""
     items: dict[str, dict] = {}
-    for line in text.split("\n"):
-        line = re.sub(r"^.*?\[\] (?=\s*\S*.*(?:<|-|=))", "", line) if line.count("[] ") and not line.endswith("[] ") else line
-        m = ACTION_RE.search(line)
-        if not m or m.start() > 14:
+    header, summary = False, None
+    for raw in body.split("\n"):
+        line = raw.split("\r")[-1]
+        if not line.strip() or line == PROCEED_Q:
             continue
-        rest = line[m.end():]
-        if len(rest) < 13:
-            continue
-        path = re.sub(r"  (\[\] ?)?$", "", rest[12:])
-        if path:
-            items[path] = {"path": path, "action": m.group(), "local": line[:m.start()].strip(),
-                           "remote": rest[1:9].strip()}
+        segs = line.split("  [] ")
+        found = []
+        for i, seg in enumerate(segs):
+            if i:                       # after a question: the command we typed is echoed first
+                seg = re.sub(r"^L(?= )", "", seg)
+            if not seg.strip():
+                continue
+            it = _plan_item(seg, i == len(segs) - 1)
+            if it is None:
+                break
+            found.append(it)
+        else:
+            if found:
+                for it in found:
+                    items[it["path"]] = it
+                continue
+        if s := SUMMARY_RE.match(line.strip()):
+            summary = int(s.group(1)) + int(s.group(2))
+        elif BYTES_RE.match(line.strip()):
+            pass
+        elif not header and not items and len(segs) == 1 and not ACTION_RE.search(line):
+            header = True               # the two folder names
+        else:
+            raise PlanError(f"“{line.strip()[:120]}”")
+    if summary is not None and summary != len(items):
+        raise PlanError(f"Unison counts {summary} items, but {len(items)} were listed")
     return list(items.values())
 
 
@@ -627,8 +681,9 @@ def run(pair: Pair, approve: int = 0, preview: bool = False, full: bool = False,
             lk.unlink(missing_ok=True)
         env = {**os.environ, "UNISON": str(home), "NO_COLOR": "1",
                # Unison files its history under the host name; pin it so that renaming the computer loses nothing
-               "UNISONLOCALHOSTNAME": "nas-sync"}
-        env.setdefault("LC_ALL", "C.UTF-8")
+               "UNISONLOCALHOSTNAME": "nas-sync",
+               # The output is parsed: never let the person's locale change it
+               "LC_ALL": "C.UTF-8", "LANG": "C.UTF-8", "LANGUAGE": ""}
         cmd = ["unison", "sync", "-ui", "text", "-dumbtty", "-color", "false", "-contactquietly"]
         if full:
             cmd += ["-fastcheck", "false"]
@@ -637,6 +692,9 @@ def run(pair: Pair, approve: int = 0, preview: bool = False, full: bool = False,
                                 env=env, cwd=str(home), start_new_session=True)
         child.append(proc)
 
+
+        emptied: list = []      # Unison said one side was completely emptied
+        interrupted: list = []  # the question Unison asked while copying
 
         def read_until_prompt() -> bool:
             """True at a question, False when Unison has ended."""
@@ -655,6 +713,16 @@ def run(pair: Pair, approve: int = 0, preview: bool = False, full: bool = False,
                 if re.search(r"Press return to continue\.?\s*\[[^\]\n]*\] ?$", buf[-200:]):
                     say("\n")
                     buf += "\n"
+                elif buf.endswith(BIGDEL_Q):
+                    # Unison's own check: one side was emptied. Saying yes only shows the list of changes;
+                    # nothing is copied until we answer that, and below every deletion then needs approval.
+                    if emptied:
+                        raise SyncError("Unison asked twice whether to go on after one side was emptied. "
+                                        "Nothing was changed.")
+                    emptied.append(True)
+                    say("y\n")
+                elif "Unrecognized command" in buf[-300:]:
+                    raise SyncError("Unison didn't understand this app's answer. Nothing was changed.")
                 elif buf.endswith("[] "):
                     return True
 
@@ -665,11 +733,20 @@ def run(pair: Pair, approve: int = 0, preview: bool = False, full: bool = False,
         plan: list[dict] = []
         asked = read_until_prompt()
         if asked:
-            if "Proceed with propagating updates?" not in buf[-80:]:
-                say("L\n")
+            if not buf.endswith(PROCEED_Q):
+                say("L\n")         # a question about one item: list the rest first
                 asked = read_until_prompt()
+                if not asked:
+                    raise SyncError("Unison ended while listing its changes. Nothing was changed.")
             plan = parse_plan(buf)
+            if not plan:
+                raise PlanError("Unison asked to go ahead, but listed nothing")
+        elif emptied:
+            raise SyncError("Unison ended after saying one side was emptied. Nothing was changed.")
         sets = sort_plan(plan)
+        if emptied and not (sets["del_local"] or sets["del_remote"] or sets["kept"]):
+            raise SyncError("Unison says one side was completely emptied, but its list of changes has no "
+                            "deletions. Nothing was changed.")
 
         stats = {"kept": sets["kept"], "stuck": sets["stuck"]}
         if asked:
@@ -681,7 +758,7 @@ def run(pair: Pair, approve: int = 0, preview: bool = False, full: bool = False,
                               preview={**{k: v[:500] for k, v in sets.items()}, "n_delete": n_del, "time": time.time()},
                               **stats)
             total = len(walk_files(pair.local)) if n_del else 0
-            risky = n_del > pair.max_delete or (n_del >= 5 and n_del * 2 >= total)
+            risky = n_del > pair.max_delete or (n_del >= 5 and n_del * 2 >= total) or (emptied and n_del > 0)
             if risky and n_del > approve:
                 say("q\n")
                 proc.wait(30)
@@ -690,7 +767,7 @@ def run(pair: Pair, approve: int = 0, preview: bool = False, full: bool = False,
                          else "deleted on one side and would be removed from the other too")
                 return finish("approval", f"{n_del} files were {where}. Nothing was changed. Review and approve first.",
                               pending=(sets["del_local"] + sets["del_remote"])[:500], pending_count=n_del, **stats)
-            say("y\n" if "Proceed with propagating updates?" in buf[-80:] else "g\n")
+            say("y\n" if buf.endswith(PROCEED_Q) else "g\n")
             write_state(pair, phase="Copying changes")
             shown = 0.0
             while True:
@@ -698,7 +775,8 @@ def run(pair: Pair, approve: int = 0, preview: bool = False, full: bool = False,
                 if not chunk:
                     break
                 buf += chunk.decode("utf-8", "surrogateescape")
-                if buf.endswith("[] "):       # an unexpected question: never guess, stop
+                if buf.endswith("[] ") and not interrupted:    # an unexpected question: never guess, stop
+                    interrupted.append(buf[-300:].rsplit("\n", 1)[-1].strip())
                     say("q\n")
                 m = re.findall(r"(\d+)%\s+(\d+)/(\d+)", buf[-2000:])
                 if m and time.time() - shown > 1:
@@ -708,6 +786,7 @@ def run(pair: Pair, approve: int = 0, preview: bool = False, full: bool = False,
             return finish(before.get("status") or "never", before.get("message", ""),
                           preview={**sets, "n_delete": 0, "time": time.time()}, **stats)
         rc = proc.wait()
+        interrupted_msg = interrupted[0] if interrupted else None
 
         tidy = re.sub(r"(?:Starting\.\.\.)?\s*\d*%?\s*(?:\d+/\d+)?\s*\([^)]*B of [^)]*\)\s+\S+ ETA\s*", "", buf)
         tidy = re.sub(r"\r", "\n", re.sub(r"[ \t]{8,}\n", "\n", tidy))
@@ -717,6 +796,10 @@ def run(pair: Pair, approve: int = 0, preview: bool = False, full: bool = False,
         skipped = re.findall(r"^\s*skipped: (.*)$", buf, re.M)
         fatal = re.search(r"Fatal error:? ?(.*(?:\n(?!\s*$).*){0,3})", buf)
         # Only exit 0 is a good sync. Output text only adds detail to a failure, it never excuses one.
+        if interrupted_msg is not None:
+            return finish("error", f"Unison asked something unexpected while copying: “{interrupted_msg}”. "
+                                   "It was stopped; some changes may not have been copied yet. "
+                                   "The next sync carries on.", **stats)
         if rc < 0:
             return finish("error", f"Unison was stopped by signal {-rc}. The sync may be incomplete; "
                                    "the next one carries on.", **stats)

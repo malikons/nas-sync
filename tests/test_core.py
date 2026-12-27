@@ -146,6 +146,9 @@ def test_wiped_small_share(w):
     w.sync("a", "b")
     for p in w.tree(w.nas): (w.nas / p).unlink()
     assert w.sync("b", expect="approval")["status"] == "approval" and len(w.tree(b)) == 7
+    shutil.rmtree(w.nas / "sub dir")
+    assert w.sync("b", expect="approval")["pending_count"] == 7
+    w.sync("b", approve=7); assert w.tree(b) == []
 
 
 @pytest.mark.xfail(strict=True, reason="kept-only exit 1 is accepted again in step 4")
@@ -284,3 +287,75 @@ def test_only_exit_0_is_ok(w, body, why):
 def test_exit_0_is_ok(w):
     w.add("a"); w.use("a"); fake_unison(w, "echo 'Nothing to do'; exit 0")
     assert w.sync("a")["last_ok"] > time.time() - 60
+
+
+HEAD = "printf 'Looking for changes\\nReconciling changes\\n\\nMy Docs        Sync               \\n'"
+GO = "read ans; case \"$ans\" in y|g) : > \"$GONE\";; esac"
+
+
+def fake_plan(w, lines, tail="exit 0", ask="Proceed with propagating updates? [] "):
+    """A fake Unison that prints a change list, asks, and records if it was told to go ahead."""
+    gone = w.tmp / "propagated"; w.mp.setenv("GONE", str(gone))
+    body = HEAD + "".join(f"; printf '%s\\n' {shlex_q(x)}" for x in lines) + f"; printf %s {shlex_q(ask)}; {GO}; {tail}"
+    fake_unison(w, body)
+    return gone
+
+
+def shlex_q(s):
+    import shlex
+    return shlex.quote(s)
+
+
+@pytest.mark.parametrize("lines", [
+    ["         <---- deleted    x.txt  ", "something this app has never seen", "",
+     "1 item will be synced, 0 skipped"],                                          # unknown line
+    ["new file ---->            a.txt  ", "", "3 items will be synced, 0 skipped"],  # count mismatch
+    ["", "0 items will be synced, 0 skipped"],                                     # asked to go with nothing
+    ["new thing ---->            a.txt  ", "", "1 item will be synced, 0 skipped"],  # unknown status
+])
+def test_unreadable_plan_changes_nothing(w, lines):
+    w.add("a"); gone = fake_plan(w, lines)
+    st = w.sync("a", expect="error")
+    assert not gone.exists() and "Nothing was changed" in st["message"], st["message"]
+
+
+def test_readable_plan_goes_ahead(w):
+    w.add("a"); gone = fake_plan(w, ["new file ---->            a b [c].txt  ",
+                                     "         <---- changed    d.txt  ", "",
+                                     "2 items will be synced, 0 skipped", "1 B to be synced from My Docs to Sync",
+                                     "1 B to be synced from Sync to My Docs", ""])
+    st = w.sync("a"); assert gone.exists() and st["last"]["up"] == 1 and st["last"]["down"] == 1
+
+
+def test_question_while_copying_is_not_ok(w):
+    w.add("a")
+    fake_plan(w, ["new file ---->            a.txt  ", "", "1 item will be synced, 0 skipped"],
+              tail="printf 'Overwrite the other file? [] '; read x; exit 0")
+    st = w.sync("a", expect="error"); assert "Overwrite the other file?" in st["message"]
+
+
+def test_locale_is_forced(w):
+    w.add("a"); w.mp.setenv("LC_ALL", "de_DE.UTF-8"); w.mp.setenv("LANG", "de_DE.UTF-8")
+    out = w.tmp / "locale"; fake_unison(w, f"echo \"$LC_ALL\" > {out}; exit 0")
+    w.sync("a"); assert out.read_text().strip() == "C.UTF-8"
+
+
+BIGDEL = ("printf 'Reconciling changes\\nThe root of one of the replicas has been completely emptied.\\n"
+          "Unison may delete everything in the other replica.  (Set the \\n"
+          "'\"'\"'confirmbigdel'\"'\"' preference to false to disable this check.)\\n\\n"
+          "Do you really want to proceed? [] '; read ans; [ \"$ans\" = y ] || exit 3; ")
+
+
+def test_emptied_replica_without_deletions_in_plan_stops(w):
+    w.add("a"); gone = w.tmp / "propagated"; w.mp.setenv("GONE", str(gone))
+    fake_unison(w, BIGDEL + "printf 'My Docs        Sync               \\nnew file ---->            a.txt  \\n\\n"
+                "1 item will be synced, 0 skipped\\n\\nProceed with propagating updates? [] '; " + GO)
+    st = w.sync("a", expect="error"); assert not gone.exists() and "emptied" in st["message"]
+
+
+
+def test_emptied_here_but_all_kept_on_nas_goes_ahead(w):
+    w.add("a"); gone = w.tmp / "propagated"; w.mp.setenv("GONE", str(gone))
+    fake_unison(w, BIGDEL + "printf 'My Docs        Sync               \\ndeleted  <=?=>            a.txt  \\n\\n"
+                "0 items will be synced, 1 skipped\\n\\nProceed with propagating updates? [] '; " + GO + "; exit 0")
+    w.sync("a"); assert gone.exists()
