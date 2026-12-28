@@ -303,3 +303,11 @@ def test_unpausing_without_reachable_systemd_still_enables_the_timer(p, monkeypa
     p.paused = True; c.apply_schedule(p); assert not wants.exists()
     p.paused = False; c.apply_schedule(p)
     assert wants.is_symlink() and wants.resolve() == (c.units_dir() / "nas-sync-docs.timer").resolve()
+
+
+def test_a_requested_sync_that_gave_up_waiting_says_why(p, monkeypatch, capsys):
+    from nassync import __main__ as m
+    monkeypatch.setattr(c, "run", lambda *a, **k: {"busy": True})
+    monkeypatch.setattr(sys, "argv", ["nas-sync", "run", "docs", "--manual"])
+    assert m.main() == 0
+    assert "already running" in capsys.readouterr().err      # the window reports the last stderr line

@@ -32,8 +32,9 @@ def main() -> int:
             # Asked for by a person: wait for a sync that is running rather than drop the request
             st = core.run(pair, a.approve, a.preview, a.full, a.manual,
                           wait=core.MANUAL_WAIT if a.manual else 0, request=a.request)
-            if st.get("busy"):
-                print("A sync of this folder is already running.")
+            if st.get("busy"):      # on stderr, so a window that asked for this sync can say why it didn't start
+                print("another sync of this folder was already running" +
+                      (" for longer than nas-sync waits" if a.manual else "") + ".", file=sys.stderr)
                 return 0
             if st.get("status") == "skipped":       # on stderr too, so the window that asked can say why
                 print(st["message"], file=sys.stderr)
