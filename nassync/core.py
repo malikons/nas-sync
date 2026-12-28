@@ -631,6 +631,13 @@ def apply_schedule(pair: Pair) -> str | None:
                  f"[Unit]\nDescription=NAS sync timer: {name}\n\n[Timer]\nOnActiveSec=1min\nOnStartupSec=2min\n"
                  f"OnUnitInactiveSec={pair.interval}min\nRandomizedDelaySec=20\n\n[Install]\nWantedBy=timers.target\n")
     if not reachable:           # installed earlier: updated above, but systemd can't load it from here
+        # What enable/disable would do, by hand, so the next login starts the timer only if it isn't paused
+        wants = d / "timers.target.wants" / f"{unit(pair)}.timer"
+        if pair.paused:
+            wants.unlink(missing_ok=True)
+        elif not wants.is_symlink():
+            wants.parent.mkdir(parents=True, exist_ok=True)
+            os.symlink(d / f"{unit(pair)}.timer", wants)
         return ("The timer was updated, but the user systemd can't be reached from here, so the change takes "
                 "effect at your next login.")
     if err := _sd("daemon-reload"):
@@ -1181,6 +1188,8 @@ def _run(pair: Pair, approve: str | None, preview: bool, full: bool, manual: boo
     buf = ""
 
     def on_term(*_):
+        # Once is enough: a second stop must not interrupt the cleanup that records the first
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
         raise _Stopped
 
     old = signal.signal(signal.SIGTERM, on_term)
@@ -1482,16 +1491,24 @@ def stopped_since(pair: Pair, t: float) -> bool:
 
 def stop_run(pair: Pair) -> None:
     """Stop the running sync, and every requested one still waiting for it or still starting."""
-    write_stop(pair)
+    try:
+        write_stop(pair)
+    except OSError:
+        pass                    # can't be noted (full disk): still stop what can be reached
+    signalled = set()
     with _requests_guard:       # stopped on purpose: not something to report as a failed start
         for req in [r for r, v in _requests.items() if v[0].id == pair.id]:
             _p, proc, log = _requests.pop(req)
             if proc.poll() is None:
                 try:
                     proc.terminate()     # started here: stop it even before it has reached the lock
+                    signalled.add(proc.pid)
                 except OSError:
                     pass
-            log.unlink(missing_ok=True)
+            try:
+                log.unlink(missing_ok=True)
+            except OSError:
+                pass
     waiting = pair.dir / "waiting"
     for f in (list(waiting.iterdir()) if waiting.is_dir() else []):
         try:
@@ -1502,7 +1519,7 @@ def stop_run(pair: Pair) -> None:
             pass
         f.unlink(missing_ok=True)
     pid = read_state(pair).get("pid")
-    if pid and is_running(pair):
+    if pid and int(pid) not in signalled and is_running(pair):     # one signal per process is enough
         try:
             os.kill(int(pid), signal.SIGTERM)
         except OSError:

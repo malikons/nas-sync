@@ -1018,3 +1018,28 @@ def test_a_batch_stops_when_the_nas_goes_away_midway(w):
     with pytest.raises(c.SyncError):
         c.batch(p, step, [f"n{i}.txt" for i in range(5)])
     assert sorted(x.name for x in a.glob("n*.txt")) == ["n0.txt", "n1.txt"]
+
+
+def test_stopping_twice_still_records_the_stop(w):
+    import threading
+    w.add("a"); fake_unison(w, "echo hello; exec sleep 60")
+    def outside(*_): pass               # a signal landing after the run must not end the test process
+    before = signal.signal(signal.SIGTERM, outside)
+    try:
+        timers = [threading.Timer(d, lambda: os.kill(os.getpid(), signal.SIGTERM)) for d in (1.5, 1.52, 1.54)]
+        for t in timers: t.start()      # Stop pressed again while the first stop is being handled
+        st = w.sync("a", expect="stopped")
+        for t in timers: t.join()
+        assert st["status"] == "stopped" and c.read_state(w.pairs["a"])["status"] == "stopped"
+        assert signal.getsignal(signal.SIGTERM) is outside                   # the run put it back
+    finally:
+        signal.signal(signal.SIGTERM, before)
+
+
+def test_stop_works_when_the_data_folder_is_read_only(w):
+    a, *_ = three(w); w.use("a"); p = w.pairs["a"]
+    os.chmod(p.dir, 0o500)
+    try:
+        c.stop_run(p)                    # must not raise
+    finally:
+        os.chmod(p.dir, 0o755)

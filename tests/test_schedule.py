@@ -294,3 +294,12 @@ def test_an_installed_timer_is_still_updated_when_systemd_cant_be_reached(p, mon
     p.interval = 60
     assert c.apply_schedule(p)                          # a warning: it can't be loaded now
     assert "OnUnitInactiveSec=60min" in (c.units_dir() / "nas-sync-docs.timer").read_text()
+
+
+def test_unpausing_without_reachable_systemd_still_enables_the_timer(p, monkeypatch):
+    c.apply_schedule(p)
+    wants = c.units_dir() / "timers.target.wants" / "nas-sync-docs.timer"
+    monkeypatch.setattr(c, "scheduler_ok", lambda: False)
+    p.paused = True; c.apply_schedule(p); assert not wants.exists()
+    p.paused = False; c.apply_schedule(p)
+    assert wants.is_symlink() and wants.resolve() == (c.units_dir() / "nas-sync-docs.timer").resolve()
