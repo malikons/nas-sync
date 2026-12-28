@@ -4,7 +4,8 @@
   log their arguments to $NAS_SYNC_TEST_HOSTLOG, so the real systemd user manager is never reached.
 - The session bus is hidden and HOME / XDG folders point into the test's temporary folder.
 - An audit hook refuses, while a test runs, any write inside the real home folder (except Python
-  caches in this source tree), any access to /mnt/nas, and any subprocess that would run a real
+  caches in this source tree), any access to a real NAS (anything under /mnt, /media or /run/media, and any
+  network or FUSE mount this machine has), and any subprocess that would run a real
   host tool or name one of those places. A refusal raises PermissionError where it happens and
   also fails the test, so a refusal swallowed in a worker thread is still reported.
 """
@@ -14,7 +15,24 @@ import pytest
 
 REAL_HOME = pwd.getpwuid(os.getuid()).pw_dir.rstrip("/")
 SOURCE = str(Path(__file__).resolve().parents[1])
-FORBIDDEN = ("/mnt/nas",)
+NETWORK_FS = ("nfs", "nfs4", "cifs", "smb3", "smbfs", "9p", "afs", "ceph", "glusterfs")
+
+
+def _real_mounts() -> tuple[str, ...]:
+    """Where a real NAS can be: the usual mount folders, and every network or FUSE mount right now."""
+    out = ["/mnt", "/media", "/run/media"]
+    try:
+        for line in open("/proc/self/mounts"):
+            _, where, fstype, *_ = line.split()
+            if fstype in NETWORK_FS or fstype.startswith("fuse.") and fstype != "fuse.portal":
+                out.append(where.replace("\\040", " "))
+    except OSError:
+        pass
+    return tuple(dict.fromkeys(out))
+
+
+FORBIDDEN = _real_mounts()
+_FORBIDDEN_IN_TEXT = re.compile("|".join(rf"(?:^|[\s=:'\"]){re.escape(f)}(?:/|$|[\s'\"])" for f in FORBIDDEN))
 HOST_TOOLS = ("systemctl", "notify-send", "sudo", "loginctl", "mount", "umount", "showmount")
 SHELLS = ("bash", "sh", "dash", "zsh", "ksh")
 # event: ((index of a path argument, index of its dir_fd argument or None), ...)
@@ -95,7 +113,7 @@ def _hook(event, args):
         executable, argv, cwd, env = (list(args) + [None] * 4)[:4]
         argv = [argv] if isinstance(argv, (str, bytes)) else list(argv or [])
         texts = [os.fsdecode(a) for a in argv if isinstance(a, (str, bytes, os.PathLike))]
-        if any(f in t for t in texts for f in FORBIDDEN):
+        if any(_FORBIDDEN_IN_TEXT.search(t) for t in texts):
             _refuse(event, args)
         if cwd and _forbidden(_norm(cwd), False):
             _refuse(event, args)

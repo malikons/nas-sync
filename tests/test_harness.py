@@ -40,7 +40,8 @@ def test_home_is_temporary():
     ("shutil.rmtree", (REAL_HOME + "/Sync", None)),
     ("os.mkdir", (REAL_HOME + "/.config/systemd/user", 0o777, None)),
     ("open", ("/mnt/nas/Sync/x.txt", "r", 0)),
-    ("os.scandir", ("/mnt/nas",)),
+    ("open", ("/media/u/disk/x.txt", "r", 0)),
+    ("os.scandir", ("/mnt",)),
     ("subprocess.Popen", ("/usr/bin/systemctl", ["/usr/bin/systemctl", "--user", "stop", "x"], None, None)),
     ("subprocess.Popen", ("unison", ["unison", "-root", "/mnt/nas/Sync"], None, None)),
 ])
