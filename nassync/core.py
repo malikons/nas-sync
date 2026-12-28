@@ -285,13 +285,16 @@ def change_pair(pair_id: str, change) -> Pair:
 def add_pair(new: Pair) -> Pair:
     """Save a newly set-up folder. Safe to repeat: an entry with the same id and the same two folders is
     the same setup being retried and is replaced. If another folder took the id meanwhile, this one gets a
-    new id. Overlap with folders added meanwhile is refused. Returns the folder as saved."""
+    new id. Overlap with folders added meanwhile is refused. The folders are marked as belonging together
+    (connect) only after that check, under the settings lock, so a refused setup never re-marks a folder
+    another entry uses. Returns the folder as saved."""
     def add(pairs: list[Pair]) -> None:
         same = lambda o: (os.path.realpath(o.local), os.path.realpath(o.remote)) == \
             (os.path.realpath(new.local), os.path.realpath(new.remote))
         resumed = next((o for o in pairs if o.id == new.id and same(o)), None)
         others = [o for o in pairs if o is not resumed]
         check_folders(new.local, new.remote, others)
+        connect(new)
         if resumed:
             pairs[pairs.index(resumed)] = new
             return

@@ -91,22 +91,29 @@ def test_settings_lock_gives_up_with_a_clear_message(monkeypatch):
             c.update_pairs(lambda ps: None)
 
 
-def test_adding_the_same_folder_again_resumes_it():
-    d = pair(1); assert c.add_pair(d).id == "f1"
-    d.share_id = "new"; assert c.add_pair(d).id == "f1"            # a retried setup
-    assert [(p.id, p.share_id) for p in c.load_pairs()] == [("f1", "new")]
+def real_pair(root, i):
+    return c.Pair(id=f"f{i}", name=f"F{i}", local=str(root / f"home/F{i}"), remote=str(root / f"nas/F{i}"))
 
 
-def test_id_taken_meanwhile_by_another_folder_gets_a_new_id():
-    c.add_pair(pair(1))
-    other = c.Pair(id="f1", name="F1", local="/home/u/Other", remote="/mnt/nas/Other")   # same name, other folders
+def test_adding_the_same_folder_again_resumes_it(tmp_path):
+    d = real_pair(tmp_path, 1); assert c.add_pair(d).id == "f1"
+    first_gen = d.generation
+    d.name = "Renamed"; assert c.add_pair(d).id == "f1"             # a retried setup
+    got = c.load_pairs()
+    assert [(p.id, p.name, p.share_id) for p in got] == [("f1", "Renamed", c.read_marker(d.remote))]
+    assert got[0].generation != first_gen                             # retried: a fresh history
+
+
+def test_id_taken_meanwhile_by_another_folder_gets_a_new_id(tmp_path):
+    c.add_pair(real_pair(tmp_path, 1))
+    other = c.Pair(id="f1", name="F1", local=str(tmp_path / "home/Other"), remote=str(tmp_path / "nas/Other"))
     assert c.add_pair(other).id == "f1-2"
     assert sorted(p.id for p in c.load_pairs()) == ["f1", "f1-2"]
 
 
-def test_overlap_added_meanwhile_is_refused():
-    c.add_pair(pair(1))
-    inside = c.Pair(id="x", name="X", local="/home/u/F1/sub", remote="/mnt/nas/X")
+def test_overlap_added_meanwhile_is_refused(tmp_path):
+    c.add_pair(real_pair(tmp_path, 1))
+    inside = c.Pair(id="x", name="X", local=str(tmp_path / "home/F1/sub"), remote=str(tmp_path / "nas/X"))
     with pytest.raises(c.SyncError, match="overlaps"):
         c.add_pair(inside)
     assert [p.id for p in c.load_pairs()] == ["f1"]
@@ -133,3 +140,19 @@ def test_app_folders_are_refused():
 
 def test_separate_folders_are_fine():
     c.check_folders("/home/u/New", "/mnt/nas/New", [pair(1)])
+
+
+def test_refused_setup_leaves_the_other_folders_marker_alone(tmp_path):
+    a = c.connect(c.Pair(id="a", name="A", local=str(tmp_path / "docs"), remote=str(tmp_path / "nas1")))
+    c.save_pairs([a])
+    mark = c.read_marker(a.local)
+    b = c.Pair(id="b", name="B", local=str(tmp_path / "docs"), remote=str(tmp_path / "nas2"))
+    with pytest.raises(c.SyncError):
+        c.add_pair(b)                                # the same local folder: refused
+    assert c.read_marker(a.local) == mark and not (tmp_path / "nas2").exists()
+
+
+def test_add_pair_connects_the_folders(tmp_path):
+    b = c.add_pair(c.Pair(id="b", name="B", local=str(tmp_path / "l"), remote=str(tmp_path / "r")))
+    assert b.share_id and b.generation and c.read_marker(b.local) == c.read_marker(b.remote) == b.share_id
+    assert c.load_pairs()[0].share_id == b.share_id

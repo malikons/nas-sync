@@ -588,7 +588,6 @@ class Wizard(Screen):
     def _finish(self, draft: Pair) -> None:
         d = Pair(**{**draft.__dict__, "ignore": list(draft.ignore)})     # never change the form's own copy
         try:
-            core.connect(d)
             core.install_self()
             if core.old_script_present():
                 core.retire_old_script()
