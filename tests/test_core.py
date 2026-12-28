@@ -788,3 +788,24 @@ def test_settling_a_vanished_copy_changes_nothing(w):
     with pytest.raises(c.SyncError):
         c.settle_conflict(p, {"path": "one (conflict_on_x).txt", "orig": "one.txt"}, True)
     assert (a / "one.txt").read_text() == "1"
+
+
+def test_unwritable_data_folder_gives_an_error_state(w):
+    a, *_ = three(w); w.use("a"); p = w.pairs["a"]
+    os.chmod(p.dir, 0o500)                      # state.json can't be rewritten
+    try:
+        st = c.run(p)
+    finally:
+        os.chmod(p.dir, 0o755)
+    assert st["status"] == "error" and str(p.dir) in st["message"]
+
+
+def test_cli_reports_os_errors_without_a_traceback(w, capsys):
+    w.add("a"); w.use("a")
+    blocker = w.tmp / "not-a-folder"; blocker.write_text("x")
+    w.mp.setenv("XDG_DATA_HOME", str(blocker))  # the data folder can't even be created
+    from nassync import __main__ as cli
+    w.mp.setattr(sys, "argv", ["nas-sync", "run", "docs"])
+    assert cli.main() == 1
+    out = capsys.readouterr()
+    assert "data folder" in out.out + out.err and "Traceback" not in out.out + out.err

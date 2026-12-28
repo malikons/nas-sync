@@ -60,6 +60,10 @@ def main() -> int:
     except core.SyncError as e:
         print(f"Error: {e}", file=sys.stderr)
         return 1
+    except OSError as e:
+        where = f": {e.filename}" if e.filename else ""
+        print(f"Error: {e.strerror or e}{where}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

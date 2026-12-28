@@ -1048,6 +1048,9 @@ def run(pair: Pair, approve: str | None = None, preview: bool = False, full: boo
         lock.__enter__()
     except Busy:
         return {**read_state(pair), "busy": True}
+    except OSError as e:
+        return {**read_state(pair), "status": "error",
+                "message": f"nas-sync can't use its data folder {pair.dir} ({e.strerror}). Nothing was changed."}
     try:
         return _run(pair, approve, preview, full, manual)
     finally:
@@ -1068,17 +1071,22 @@ def _run(pair: Pair, approve: str | None, preview: bool, full: bool, manual: boo
         raise _Stopped
 
     old = signal.signal(signal.SIGTERM, on_term)
-    write_state(pair, phase="Checking the NAS", progress=None, pid=os.getpid(), started=started)
 
     def finish(status: str, message: str = "", **extra) -> dict:
-        st = write_state(pair, status=status, message=message, phase=None, progress=None, pid=None,
-                         finished=time.time(), **extra)
+        fields_ = dict(status=status, message=message, phase=None, progress=None, pid=None, finished=time.time(), **extra)
+        try:
+            st = write_state(pair, **fields_)
+        except OSError as e:     # report what happened even if it can't be saved
+            note = f"Its result couldn't be saved in {pair.dir} ({e.strerror})."
+            st = {**before, **fields_, "status": "error",
+                  "message": f"{message} {note}".strip() if status == "error" else f"The sync finished. {note}"}
         if status not in ("offline", "preview", "stopped"):
             if status != before.get("status") and pair.notify and not manual and status in ("error", "approval"):
                 notify(f"{pair.name}: needs your attention", message)
         return st
 
     try:
+        write_state(pair, phase="Checking the NAS", progress=None, pid=os.getpid(), started=started)
         approved = load_approval(pair, approve) if approve else set()
         if not version_ok(unison_version()):
             return finish("error", "Unison 2.52 or newer is missing. Install it with: " + install_hint())
@@ -1262,9 +1270,15 @@ def _run(pair: Pair, approve: str | None, preview: bool, full: bool, manual: boo
     except _Stopped:
         return finish("stopped", "You stopped this sync. The next one carries on.")
     except SyncError as e:
-        _log(pair, f"\n=== {datetime.now():%Y-%m-%d %H:%M:%S} {e}\n{buf[-3000:]}\n")
+        try:
+            _log(pair, f"\n=== {datetime.now():%Y-%m-%d %H:%M:%S} {e}\n{buf[-3000:]}\n")
+        except OSError:
+            pass
         return finish("error", str(e))
-    except (OSError, subprocess.SubprocessError) as e:
+    except OSError as e:
+        where = f" ({e.filename})" if e.filename else ""
+        return finish("error", f"The sync stopped: {e.strerror or e}{where}.")
+    except subprocess.SubprocessError as e:
         return finish("error", f"The sync stopped: {e}")
     finally:
         signal.signal(signal.SIGTERM, old)
