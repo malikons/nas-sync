@@ -1472,6 +1472,16 @@ def settle_conflict(pair: Pair, item: dict, use_copy: bool) -> None:
     """Keep one of the two versions. The other goes to the NAS trash or the local backups."""
     need_both(pair)
     copy, orig = _safe(pair.local, item["path"]), _safe(pair.local, item["orig"])
+    # Every check first: nothing is changed unless all of them pass
+    head, name = os.path.split(item["path"])
+    if not CONFLICT_RE.search(name) or os.path.join(head, CONFLICT_RE.sub("", name)) != item["orig"]:
+        raise SyncError("That isn't a saved conflict copy of this file. Nothing was changed.")
+    if not copy.is_file() or copy.is_symlink():
+        raise SyncError("The saved copy is no longer there. Nothing was changed.")
+    if not os.path.lexists(_safe(pair.remote, item["path"])):
+        raise SyncError("This copy hasn't reached the NAS yet. Sync first, then try again. Nothing was changed.")
+    if use_copy and os.path.lexists(orig) and (orig.is_symlink() or not orig.is_file()):
+        raise SyncError(f"“{item['orig']}” isn't a plain file any more. Nothing was changed.")
     if use_copy:
         if orig.exists():
             kept = pair.backups / f"{item['orig']}"
@@ -1486,8 +1496,6 @@ def settle_conflict(pair: Pair, item: dict, use_copy: bool) -> None:
         finally:
             if os.path.lexists(tmp):
                 os.unlink(tmp)
-    if not os.path.lexists(_safe(pair.remote, item["path"])):
-        raise SyncError("This copy hasn't reached the NAS yet. Sync first, then try again.")
     delete_everywhere(pair, [item["path"]])
     copy.unlink(missing_ok=True)
 

@@ -769,3 +769,21 @@ def test_small_delete_without_unsynced_files_needs_no_approval(w):
     for i in range(30): put(a / f"keep/{i}.txt", "x", -50)
     put(a / "m/1.txt", "x", -50); w.sync("a", "b")
     shutil.rmtree(w.nas / "m"); w.sync("b"); assert not (b / "m").exists()
+
+
+@pytest.mark.parametrize("use_copy", [True, False])
+def test_settling_checks_everything_before_changing_anything(w, use_copy):
+    a, *_ = three(w); w.use("a"); p = w.pairs["a"]
+    put(a / "one (conflict_on_x).txt", "copy")                  # not on the NAS yet
+    before = snapshot(w.nas, a, p.backups) if Path(p.backups).exists() else snapshot(w.nas, a)
+    with pytest.raises(c.SyncError, match="hasn't reached the NAS"):
+        c.settle_conflict(p, {"path": "one (conflict_on_x).txt", "orig": "one.txt"}, use_copy)
+    after = snapshot(w.nas, a, p.backups) if Path(p.backups).exists() else snapshot(w.nas, a)
+    assert after == before and (a / "one.txt").read_text() == "1"
+
+
+def test_settling_a_vanished_copy_changes_nothing(w):
+    a, *_ = three(w); w.use("a"); p = w.pairs["a"]
+    with pytest.raises(c.SyncError):
+        c.settle_conflict(p, {"path": "one (conflict_on_x).txt", "orig": "one.txt"}, True)
+    assert (a / "one.txt").read_text() == "1"
