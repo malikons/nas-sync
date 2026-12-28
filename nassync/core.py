@@ -614,9 +614,11 @@ def next_syncs(pairs: list[Pair]) -> dict[str, float | None] | None:
 def apply_schedule(pair: Pair) -> str | None:
     """Create or update the timer and check that systemd did what was asked.
     Returns a warning saying what didn't work, or None if all is well."""
-    if not scheduler_ok():      # nothing to load the units: don't leave files that look like a timer
-        return "This system has no systemd user session, so folders sync only when you press “Sync now”."
     d = units_dir()
+    no_sd = "This system has no systemd user session, so folders sync only when you press “Sync now”."
+    reachable = scheduler_ok()
+    if not reachable and not (d / f"{unit(pair)}.timer").exists():
+        return no_sd            # nothing could load the units: don't leave files that look like a timer
     # --timer: a run started by the timer does nothing while the folder is paused, even if pausing failed
     cmd = " ".join(_sd_quote(c) for c in [*self_command(), "run", pair.id, "--timer"])
     name = pair.name.replace("%", "%%").replace("\n", " ")
@@ -628,6 +630,9 @@ def apply_schedule(pair: Pair) -> str | None:
     write_atomic(d / f"{unit(pair)}.timer",
                  f"[Unit]\nDescription=NAS sync timer: {name}\n\n[Timer]\nOnActiveSec=1min\nOnStartupSec=2min\n"
                  f"OnUnitInactiveSec={pair.interval}min\nRandomizedDelaySec=20\n\n[Install]\nWantedBy=timers.target\n")
+    if not reachable:           # installed earlier: updated above, but systemd can't load it from here
+        return ("The timer was updated, but the user systemd can't be reached from here, so the change takes "
+                "effect at your next login.")
     if err := _sd("daemon-reload"):
         return f"systemd didn't load the new timer settings ({err})."
     t = f"{unit(pair)}.timer"
@@ -1119,6 +1124,7 @@ def run(pair: Pair, approve: str | None = None, preview: bool = False, full: boo
     wait: how long to wait for a sync or change that is running, instead of returning "busy".
     request: the id start_run gave this run; it is recorded in the state once the sync really starts."""
     waited = False
+    asked = time.time()
     try:
         lock = pair_lock(pair, reentrant=False)     # never sync in the middle of a change
         try:
@@ -1134,6 +1140,8 @@ def run(pair: Pair, approve: str | None = None, preview: bool = False, full: boo
         return {**read_state(pair), "status": "error",
                 "message": f"nas-sync can't use its data folder {pair.dir} ({e.strerror}). Nothing was changed."}
     try:
+        if waited and stopped_since(pair, asked):
+            return {"status": "skipped", "message": f"Skipped: syncs of “{pair.name}” were stopped while this one waited."}
         if waited:
             # Hours may have passed: sync the folder as it is set up now, or not at all
             try:
@@ -1459,11 +1467,31 @@ def failed_requests() -> list[tuple[Pair, str]]:
     return out
 
 
+def write_stop(pair: Pair) -> None:
+    """Note the time of a stop, so a requested sync that only gets the folder later doesn't go ahead."""
+    pair.dir.mkdir(parents=True, exist_ok=True)
+    write_atomic(pair.dir / "stopped", f"{time.time()}\n")
+
+
+def stopped_since(pair: Pair, t: float) -> bool:
+    try:
+        return float((pair.dir / "stopped").read_text()) >= t
+    except (OSError, ValueError):
+        return False
+
+
 def stop_run(pair: Pair) -> None:
-    """Stop the running sync, and every requested one still waiting for it."""
+    """Stop the running sync, and every requested one still waiting for it or still starting."""
+    write_stop(pair)
     with _requests_guard:       # stopped on purpose: not something to report as a failed start
         for req in [r for r, v in _requests.items() if v[0].id == pair.id]:
-            _requests.pop(req)[2].unlink(missing_ok=True)
+            _p, proc, log = _requests.pop(req)
+            if proc.poll() is None:
+                try:
+                    proc.terminate()     # started here: stop it even before it has reached the lock
+                except OSError:
+                    pass
+            log.unlink(missing_ok=True)
     waiting = pair.dir / "waiting"
     for f in (list(waiting.iterdir()) if waiting.is_dir() else []):
         try:

@@ -260,6 +260,11 @@ class Sub(Fresh, Screen):
     def load(self) -> None:
         pass
 
+    def unmark(self) -> None:
+        """After an action: its marks are used up, so the next action can't repeat it by accident."""
+        for t in self.query(PickTable):
+            t.marked.clear()
+
     def run_batch(self, fn, items: list) -> core.Batch:
         """From a worker: fn(item) for each item, NAS checked once, with progress shown and x to stop."""
         self.cancel_asked = False
@@ -1083,7 +1088,7 @@ class Browse(Sub):
             self.fail(e)
         else:
             self.say(f"Moved {plural(n, 'item')} to the NAS trash.")
-        self.app.call_from_thread(self.load)
+        self.app.call_from_thread(lambda: (self.unmark(), self.load()))
 
     def action_rename(self) -> None:
         t = self.query_one(PickTable)
@@ -1106,7 +1111,7 @@ class Browse(Sub):
             self.fail(e)
         else:
             self.say("Renamed. Each computer follows at its next sync.")
-        self.app.call_from_thread(self.load)
+        self.app.call_from_thread(lambda: (self.unmark(), self.load()))
 
     def action_copy(self) -> None:
         got = [g for g in self.query_one(PickTable).chosen() if not g["here"] or g["dir"]]
@@ -1127,7 +1132,7 @@ class Browse(Sub):
             self.fail(e)
         else:
             self.say(text)
-        self.app.call_from_thread(self.load)
+        self.app.call_from_thread(lambda: (self.unmark(), self.load()))
 
 
 # ------------------------------------------------------------------ review
@@ -1260,6 +1265,7 @@ class Review(Sub):
 
     def done_acting(self) -> None:
         self.acting = False
+        self.unmark()
         self.load()
 
     @on(Button.Pressed)
@@ -1382,6 +1388,7 @@ class Recover(Sub):
 
     def done_acting(self) -> None:
         self.acting = False
+        self.unmark()
         self.load()
 
     @on(Button.Pressed)

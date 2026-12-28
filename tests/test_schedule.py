@@ -261,3 +261,36 @@ def test_a_timer_that_cant_be_reached_is_reported_when_removed(p, monkeypatch):
     monkeypatch.setattr(c, "scheduler_ok", lambda: False)  # now unreachable (ssh without a session bus)
     warn = c.remove_schedule(p)
     assert warn and "couldn't be stopped" in warn and not (c.units_dir() / "nas-sync-docs.timer").exists()
+
+
+def test_stop_also_stops_a_request_that_is_still_starting(p):
+    import fcntl
+    Path(p.local).mkdir(); Path(p.remote).mkdir(); c.connect(p); c.save_pairs([p])
+    p.dir.mkdir(parents=True, exist_ok=True)
+    with open(p.dir / "lock", "a") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        req = c.start_run(p)
+        proc = c._requests[req][1]
+        c.stop_run(p)                                   # at once: it hasn't reached the lock yet
+        wait_for(lambda: proc.poll() is not None)
+    assert req not in c.read_state(p).get("requests", [])
+
+
+def test_a_run_waiting_when_stop_was_pressed_does_not_go_ahead(p):
+    import threading
+    Path(p.local).mkdir(); Path(p.remote).mkdir(); c.connect(p); c.save_pairs([p])
+    t = _hold(p, 1.5)
+    out = {}
+    w = threading.Thread(target=lambda: out.update(c.run(p, manual=True, wait=10, request="r9")))
+    w.start(); time.sleep(0.3)
+    c.write_stop(p)                                     # what stop_run leaves for runs it can't reach
+    t.join(); w.join()
+    assert out["status"] == "skipped" and "stopped" in out["message"]
+
+
+def test_an_installed_timer_is_still_updated_when_systemd_cant_be_reached(p, monkeypatch):
+    c.apply_schedule(p)
+    monkeypatch.setattr(c, "scheduler_ok", lambda: False)
+    p.interval = 60
+    assert c.apply_schedule(p)                          # a warning: it can't be loaded now
+    assert "OnUnitInactiveSec=60min" in (c.units_dir() / "nas-sync-docs.timer").read_text()

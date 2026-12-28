@@ -201,3 +201,20 @@ async def test_marks_survive_a_reload_after_a_sync(home, monkeypatch):
         t = app.screen.query_one("#trash")
         assert [i["path"] for i in t.chosen()] == before == ["t2.txt", "t3.txt"]
         assert t.items[t.cursor_row]["path"] == cur
+
+
+@pytest.mark.asyncio
+async def test_marks_are_cleared_after_the_action_that_used_them(home, monkeypatch):
+    h, nas = home; p = one_pair(h, nas)
+    for n in ("a", "b"):
+        f = p.backups / f".bak.1.{n}.txt"; f.parent.mkdir(parents=True, exist_ok=True); f.write_text("old " + n)
+    app = ui.NasSync()
+    async with app.run_test(size=(110, 36)) as pilot:
+        await until(pilot, lambda: isinstance(app.screen, ui.Dashboard), "dashboard")
+        await pilot.press("u"); await until(pilot, lambda: isinstance(app.screen, ui.Recover) and app.screen.query_one("#old").items, "recover")
+        app.screen.query_one("#tabs", TabbedContent).active = "t-old"; await pilot.pause()
+        t = app.screen.query_one("#old"); t.marked = {0, 1}
+        await click(pilot, "#unold")
+        await until(pilot, lambda: (h / "Docs" / "a.txt").exists() and not app.screen.acting, "restored")
+        await pilot.pause(0.3)
+        assert app.screen.query_one("#old").marked == set()
