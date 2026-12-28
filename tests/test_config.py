@@ -110,3 +110,26 @@ def test_overlap_added_meanwhile_is_refused():
     with pytest.raises(c.SyncError, match="overlaps"):
         c.add_pair(inside)
     assert [p.id for p in c.load_pairs()] == ["f1"]
+
+
+@pytest.mark.parametrize("local,remote", [
+    ("/mnt/nas/F1/sub", "/mnt/nas/New"),        # new local folder inside another pair's NAS folder
+    ("/home/u/New", "/home/u/F1/inner"),         # new NAS folder inside another pair's local folder
+    ("/mnt/nas", "/mnt/other/New"),              # new local folder contains another pair's NAS folder
+    ("/home/u/New", "/"),                        # the whole machine as the NAS folder
+])
+def test_cross_overlap_is_refused(local, remote):
+    with pytest.raises(c.SyncError):
+        c.check_folders(local, remote, [pair(1)])
+
+
+def test_app_folders_are_refused():
+    for bad in (c.data_dir() / "x", c.config_dir(), c.data_dir().parent):
+        with pytest.raises(c.SyncError, match="nas-sync"):
+            c.check_folders(str(bad), "/mnt/nas/New", [])
+        with pytest.raises(c.SyncError, match="nas-sync"):
+            c.check_folders("/home/u/New", str(bad), [])
+
+
+def test_separate_folders_are_fine():
+    c.check_folders("/home/u/New", "/mnt/nas/New", [pair(1)])

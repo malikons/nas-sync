@@ -338,15 +338,26 @@ def check_folders(local: str, remote: str, others: list[Pair]) -> None:
     def inside(a: str, b: str) -> bool:
         return a == b or a.startswith(b.rstrip("/") + "/")
 
-    if inside(lo, re_) or inside(re_, lo):
+    def overlap(a: str, b: str) -> bool:
+        return inside(a, b) or inside(b, a)
+
+    if re_ == "/":
+        raise SyncError("Choose a folder on the NAS, not the whole computer.")
+    if overlap(lo, re_):
         raise SyncError("One of these folders is inside the other. Choose two separate folders.")
+    for label, mine in (("local", lo), ("NAS", re_)):
+        for d in (config_dir(), data_dir()):
+            if overlap(mine, os.path.realpath(d)):
+                raise SyncError(f"The {label} folder overlaps with {d}, where nas-sync keeps its own settings and "
+                                "data. Choose another folder.")
     for o in others:
-        ol = os.path.realpath(o.local)
-        if inside(lo, ol) or inside(ol, lo):
-            raise SyncError(f"The local folder overlaps with “{o.name}”, which already syncs {o.local}.")
-        orr = os.path.realpath(o.remote)
-        if inside(re_, orr) or inside(orr, re_):
-            raise SyncError(f"The NAS folder overlaps with “{o.name}”, which already syncs {o.remote}.")
+        # Every folder of every pair counts: a local folder inside another pair's NAS folder would sync
+        # the NAS into itself, and the other way round.
+        for theirs, which in ((o.local, "local folder"), (o.remote, "NAS folder")):
+            t = os.path.realpath(theirs)
+            for label, mine in (("local", lo), ("NAS", re_)):
+                if overlap(mine, t):
+                    raise SyncError(f"The {label} folder overlaps with the {which} of “{o.name}” ({theirs}).")
 
 
 # ---------------------------------------------------------------- mounts
