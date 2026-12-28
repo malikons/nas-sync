@@ -1493,9 +1493,12 @@ def stop_run(pair: Pair) -> None:
     """Stop the running sync, and every requested one still waiting for it or still starting. Each step is
     best effort, so no file problem keeps a sync going."""
     signalled = set()
+    with _requests_guard:       # the requests made before Stop was pressed are the ones it stops
+        mine = [r for r, v in _requests.items() if v[0].id == pair.id]
     try:
-        # First: a run waiting for the folder checks this note when it gets the lock, which can be as soon
-        # as the running sync below is signalled and lets go
+        # Then the note: a run waiting for the folder checks it when it gets the lock, which can be as soon
+        # as the running sync below is signalled and lets go. A request made after the list above but
+        # before this note skips itself when its turn comes, and says why.
         write_stop(pair)
     except OSError:
         pass                    # can't be noted (full disk): still stop what can be reached
@@ -1507,7 +1510,7 @@ def stop_run(pair: Pair) -> None:
     except (OSError, ValueError):
         pass
     with _requests_guard:       # stopped on purpose: not something to report as a failed start
-        ours = {r: _requests.pop(r) for r in [r for r, v in _requests.items() if v[0].id == pair.id]}
+        ours = {r: _requests.pop(r) for r in mine if r in _requests}
     for _p, proc, log in ours.values():
         if proc.poll() is None and proc.pid not in signalled:     # one signal per process is enough
             try:
@@ -1638,6 +1641,9 @@ def delete_everywhere(pair: Pair, rels: list[str], moved=None) -> int:
     when = f"{datetime.now():%Y-%m-%d_%H%M%S}"
     srcs = [(rel, _safe(pair.remote, rel)) for rel in rels]
     if not any(os.path.lexists(x) for _, x in srcs):
+        for rel in rels:        # already gone: nothing left to do for them
+            if moved:
+                moved(rel)
         return 0
     trash = trash_root(pair)
     trash.mkdir(exist_ok=True)
@@ -1652,7 +1658,9 @@ def delete_everywhere(pair: Pair, rels: list[str], moved=None) -> int:
         raise SyncError("The NAS trash has too many batches from this second. Try again.")
     n = 0
     for rel, src in srcs:
-        if not os.path.lexists(src):
+        if not os.path.lexists(src):     # already gone (or inside a folder moved just before): handled
+            if moved:
+                moved(rel)
             continue
         dst = batch / rel
         if os.path.lexists(dst):

@@ -1084,3 +1084,31 @@ def test_trashing_reports_each_item_as_it_moves(w, monkeypatch):
     with pytest.raises(OSError):
         c.delete_everywhere(p, ["x.txt", "y.txt"], moved=moved.append)
     assert moved == ["x.txt"]
+
+
+def test_trashing_counts_items_already_gone_as_handled(w):
+    a, *_ = three(w); w.use("a"); p = w.pairs["a"]
+    put(w.nas / "d/in.txt", "x"); put(w.nas / "x.txt", "x")
+    moved = []
+    assert c.delete_everywhere(p, ["d", "d/in.txt", "gone.txt", "x.txt"], moved=moved.append) == 2
+    assert sorted(moved) == ["d", "d/in.txt", "gone.txt", "x.txt"]
+    moved.clear(); assert c.delete_everywhere(p, ["gone.txt"], moved=moved.append) == 0 and moved == ["gone.txt"]
+
+
+def test_stop_leaves_requests_made_after_it_alone(w, monkeypatch):
+    a, *_ = three(w); w.use("a"); p = w.pairs["a"]
+
+    class Proc:
+        def __init__(self): self.pid, self.stopped = 99999, False
+        def poll(self): return None
+        def terminate(self): self.stopped = True
+    before, after = Proc(), Proc()
+    c._requests["old"] = (p, before, p.dir / "starts" / "old.log")
+    real = c.write_stop
+
+    def stop_and_a_new_request_arrives(pair):
+        c._requests["new"] = (p, after, p.dir / "starts" / "new.log")
+        real(pair)
+    monkeypatch.setattr(c, "write_stop", stop_and_a_new_request_arrives)
+    c.stop_run(p)
+    assert before.stopped and not after.stopped and "new" in c._requests and "old" not in c._requests
