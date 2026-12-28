@@ -53,3 +53,39 @@ def test_bad_file_is_refused_with_the_reason(raw, why):
     with pytest.raises(c.SyncError, match=why) as e:
         c.load_pairs()
     assert "config.json" in str(e.value)
+
+
+def pair(i):
+    return c.Pair(id=f"f{i}", name=f"F{i}", local=f"/home/u/F{i}", remote=f"/mnt/nas/F{i}")
+
+
+def test_overlapping_changes_are_not_lost():
+    c.save_pairs([])
+    started = threading.Event()
+
+    def slow(ps):
+        started.set(); time.sleep(0.4); ps.append(pair(1))
+    t = threading.Thread(target=c.update_pairs, args=(slow,)); t.start(); started.wait(5)
+    c.update_pairs(lambda ps: ps.append(pair(2)))          # while the slow change is half-way
+    t.join()
+    assert sorted(p.id for p in c.load_pairs()) == ["f1", "f2"]
+
+
+def test_change_that_fails_saves_nothing():
+    c.save_pairs([pair(1)])
+
+    def boom(ps):
+        ps.append(pair(2)); raise c.SyncError("no")
+    with pytest.raises(c.SyncError):
+        c.update_pairs(boom)
+    assert [p.id for p in c.load_pairs()] == ["f1"]
+
+
+def test_settings_lock_gives_up_with_a_clear_message(monkeypatch):
+    import fcntl
+    monkeypatch.setattr(c, "CONFIG_LOCK_WAIT", 0.3)
+    c.config_dir().mkdir(parents=True, exist_ok=True)
+    with open(c.config_dir() / ".lock", "a") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        with pytest.raises(c.SyncError, match="settings"):
+            c.update_pairs(lambda ps: None)

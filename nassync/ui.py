@@ -525,7 +525,7 @@ class Wizard(Screen):
             core.install_self()
             if core.old_script_present():
                 core.retire_old_script()
-            core.save_pairs([*core.load_pairs(), d])
+            core.update_pairs(lambda pairs: pairs.append(d))
             warn = core.apply_schedule(d)
             core.start_run(d)
         except (SyncError, OSError) as e:
@@ -740,10 +740,13 @@ class Dashboard(Screen):
         cur = self.current
         if not cur:
             return
-        pairs = core.load_pairs()
-        p = next(x for x in pairs if x.id == cur.id)
-        p.paused = not p.paused
-        core.save_pairs(pairs)
+        def flip(p: Pair, _all) -> None:
+            p.paused = not p.paused
+        try:
+            p = core.change_pair(cur.id, flip)
+        except SyncError as e:
+            self.app.call_from_thread(self.notify, str(e), severity="error", markup=False)
+            return
         core.apply_schedule(p)
         self.app.call_from_thread(self.reload)
         self.app.call_from_thread(self.notify, "Paused. “Sync now” still works." if p.paused else "Resumed.")
@@ -1214,9 +1217,20 @@ class Settings(Sub):
         kept = len(core.read_state(p).get("kept", []))
 
         def save(yes: bool | None = True) -> None:
-            if yes:
-                core.save_pairs(pairs)
-                self._apply(p)
+            if not yes:
+                return
+
+            def edit(cur: Pair, everyone: list[Pair]) -> None:     # onto the settings as they are now
+                if any(o.name == p.name and o.id != cur.id for o in everyone):
+                    raise SyncError("Choose a name that isn't empty or already in use.")
+                for k in ("name", "max_delete", "versions", "interval", "protect", "notify", "ignore"):
+                    setattr(cur, k, getattr(p, k))
+            try:
+                saved = core.change_pair(p.id, edit)
+            except SyncError as e:
+                self.query_one("#rule-err", Static).update(Text(str(e)))
+                return
+            self._apply(saved)
         if was and not p.protect and kept:
             self.app.push_screen(Ask("Turn off delete protection?", f"You've deleted {plural(kept, 'item')} here that the NAS still "
                                      "has. The next sync would delete them on the NAS and your other computers too, without using "
@@ -1252,11 +1266,13 @@ class Settings(Sub):
     @work(thread=True)
     def _do_reconnect(self) -> None:
         try:
-            pairs = core.load_pairs()
-            p = next(x for x in pairs if x.id == self.pair.id)
+            p = next(x for x in core.load_pairs() if x.id == self.pair.id)
             core.reset(p)
             core.connect(p)
-            core.save_pairs(pairs)
+
+            def fresh(cur: Pair, _all) -> None:
+                cur.share_id, cur.generation = p.share_id, p.generation
+            p = core.change_pair(p.id, fresh)
             core.start_run(p)
         except (SyncError, OSError) as e:
             self.fail(e)
@@ -1269,7 +1285,10 @@ class Settings(Sub):
             if yes:
                 core.stop_run(self.pair)
                 core.remove_schedule(self.pair)
-                core.save_pairs([p for p in core.load_pairs() if p.id != self.pair.id])
+
+                def drop(pairs: list[Pair]) -> None:
+                    pairs[:] = [x for x in pairs if x.id != self.pair.id]
+                core.update_pairs(drop)
                 self.app.pop_screen()
         self.app.push_screen(Ask(f"Stop syncing “{self.pair.name}”?", "Both folders and all their files stay where they are. They just no "
                                  "longer follow each other.", "Stop syncing", danger=True), go)

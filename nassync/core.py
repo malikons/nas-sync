@@ -223,9 +223,63 @@ def load_pairs() -> list[Pair]:
         raise SyncError(f"The settings file {path} can't be used: {e}. Fix or move it, then start again.")
 
 
-def save_pairs(pairs: list[Pair]) -> None:
+CONFIG_LOCK_WAIT = 30.0     # seconds to wait for another change of the settings to finish
+
+
+@contextmanager
+def config_lock():
+    """Only one change of the settings file at a time, across every copy of the app."""
+    config_dir().mkdir(parents=True, exist_ok=True)
+    f = open(config_dir() / ".lock", "a")
+    end = time.monotonic() + CONFIG_LOCK_WAIT
+    try:
+        while True:
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.monotonic() > end:
+                    raise SyncError("The settings are being changed somewhere else (another nas-sync window?). "
+                                    "Try again in a moment.")
+                time.sleep(0.05)
+        yield
+    finally:
+        f.close()
+
+
+def _write_pairs(pairs: list[Pair]) -> None:
     write_atomic(config_dir() / "config.json",
                  json.dumps({"version": CONFIG_VERSION, "folders": [asdict(p) for p in pairs]}, indent=2) + "\n")
+
+
+def save_pairs(pairs: list[Pair]) -> None:
+    """Replace every folder's settings. To change some of them, use update_pairs()."""
+    with config_lock():
+        _write_pairs(pairs)
+
+
+def update_pairs(change) -> list[Pair]:
+    """Read the settings, let change(pairs) edit the list in place, and write it back, all under the lock,
+    so that changes made elsewhere in the meantime are never lost. If change raises, nothing is written."""
+    with config_lock():
+        pairs = load_pairs()
+        change(pairs)
+        _write_pairs(pairs)
+        return pairs
+
+
+def change_pair(pair_id: str, change) -> Pair:
+    """update_pairs() for one folder: change(pair, all_pairs) edits it. Returns the folder as saved."""
+    out: list[Pair] = []
+
+    def one(pairs: list[Pair]) -> None:
+        p = next((x for x in pairs if x.id == pair_id), None)
+        if p is None:
+            raise SyncError("This folder was removed in the meantime. Nothing was saved.")
+        change(p, pairs)
+        out.append(p)
+    update_pairs(one)
+    return out[0]
 
 
 def find_pair(key: str) -> Pair:
