@@ -138,8 +138,8 @@ def test_timespans(text, secs):
 
 
 def test_removing_without_user_systemd_is_quiet(p, monkeypatch):
-    c.apply_schedule(p)
     monkeypatch.setattr(c, "scheduler_ok", lambda: False)
+    c.apply_schedule(p)                                 # writes nothing without a user systemd
     monkeypatch.setenv("FAKE_SYSTEMCTL_FAIL", "disable daemon-reload")     # what a missing bus looks like
     assert c.remove_schedule(p) is None
     assert not (c.units_dir() / "nas-sync-docs.timer").exists()
@@ -196,3 +196,68 @@ def test_a_manual_run_waits_for_the_running_one(p):
     st = c.run(p, manual=True, wait=10, request="abc")
     t.join()
     assert not st.get("busy") and st["status"] == "ok" and "abc" in st["requests"]
+
+
+def _hold(p, secs):
+    import threading
+    held = threading.Event()
+
+    def other():
+        with c.pair_lock(p):
+            held.set(); time.sleep(secs)
+    t = threading.Thread(target=other); t.start(); held.wait()
+    return t
+
+
+def test_a_waiting_run_skips_a_folder_removed_meanwhile(p):
+    Path(p.local).mkdir(); Path(p.remote).mkdir(); c.connect(p); c.save_pairs([p])
+    t = _hold(p, 1.0)
+    c.save_pairs([])                                    # "Stop syncing" while the request waits
+    st = c.run(p, manual=True, wait=10, request="r1"); t.join()
+    assert st["status"] == "skipped" and "no longer" in st["message"]
+
+
+def test_a_waiting_run_skips_a_folder_reconnected_meanwhile(p):
+    Path(p.local).mkdir(); Path(p.remote).mkdir(); c.connect(p); c.save_pairs([p])
+    t = _hold(p, 1.0)
+    fresh = c.Pair(**{**p.__dict__, "generation": "fffffffffff0"}); c.save_pairs([fresh])
+    st = c.run(p, manual=True, wait=10, request="r2"); t.join()
+    assert st["status"] == "skipped" and "reconnected" in st["message"]
+
+
+def test_a_waiting_run_uses_the_settings_as_they_are_now(p, monkeypatch):
+    Path(p.local).mkdir(); Path(p.remote).mkdir(); c.connect(p); c.save_pairs([p])
+    t = _hold(p, 1.0)
+    newer = c.Pair(**{**p.__dict__, "max_delete": 3}); c.save_pairs([newer])
+    used = []
+    real = c._run
+    monkeypatch.setattr(c, "_run", lambda pair, *a, **k: (used.append(pair.max_delete), real(pair, *a, **k))[1])
+    c.run(p, manual=True, wait=10); t.join()
+    assert used == [3]
+
+
+def test_stop_cancels_requests_still_waiting(p):
+    import fcntl
+    Path(p.local).mkdir(); Path(p.remote).mkdir(); c.connect(p); c.save_pairs([p])
+    p.dir.mkdir(parents=True, exist_ok=True)
+    with open(p.dir / "lock", "a") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)                   # "a sync is running" in another process
+        req = c.start_run(p)
+        wait_for(lambda: list((p.dir / "waiting").glob("*")) if (p.dir / "waiting").exists() else [])
+        c.stop_run(p)
+        proc = c._requests.get(req, (None, None))[1]
+        assert proc is None or wait_for(lambda: proc.poll() is not None)
+    assert c.failed_requests() == []                    # stopped on purpose: nothing to report
+
+
+def test_without_user_systemd_no_unit_files_are_written(p, monkeypatch):
+    monkeypatch.setattr(c, "scheduler_ok", lambda: False)
+    assert "systemd" in c.apply_schedule(p)
+    assert not (c.units_dir() / "nas-sync-docs.timer").exists()
+
+
+def test_a_timer_that_cant_be_reached_is_reported_when_removed(p, monkeypatch):
+    c.apply_schedule(p)                                 # installed while systemd answered
+    monkeypatch.setattr(c, "scheduler_ok", lambda: False)  # now unreachable (ssh without a session bus)
+    warn = c.remove_schedule(p)
+    assert warn and "couldn't be stopped" in warn and not (c.units_dir() / "nas-sync-docs.timer").exists()

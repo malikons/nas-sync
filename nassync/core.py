@@ -614,6 +614,8 @@ def next_syncs(pairs: list[Pair]) -> dict[str, float | None] | None:
 def apply_schedule(pair: Pair) -> str | None:
     """Create or update the timer and check that systemd did what was asked.
     Returns a warning saying what didn't work, or None if all is well."""
+    if not scheduler_ok():      # nothing to load the units: don't leave files that look like a timer
+        return "This system has no systemd user session, so folders sync only when you press “Sync now”."
     d = units_dir()
     # --timer: a run started by the timer does nothing while the folder is paused, even if pausing failed
     cmd = " ".join(_sd_quote(c) for c in [*self_command(), "run", pair.id, "--timer"])
@@ -626,8 +628,6 @@ def apply_schedule(pair: Pair) -> str | None:
     write_atomic(d / f"{unit(pair)}.timer",
                  f"[Unit]\nDescription=NAS sync timer: {name}\n\n[Timer]\nOnActiveSec=1min\nOnStartupSec=2min\n"
                  f"OnUnitInactiveSec={pair.interval}min\nRandomizedDelaySec=20\n\n[Install]\nWantedBy=timers.target\n")
-    if not scheduler_ok():
-        return "This system has no systemd user session, so folders sync only when you press “Sync now”."
     if err := _sd("daemon-reload"):
         return f"systemd didn't load the new timer settings ({err})."
     t = f"{unit(pair)}.timer"
@@ -650,8 +650,14 @@ def remove_schedule(pair: Pair) -> str | None:
     Returns a warning saying what didn't work, or None."""
     problems = []
     files = [units_dir() / f"{unit(pair)}.{ext}" for ext in ("service", "timer")]
-    # Without a user systemd there is no timer to stop; a timer never set up needs no stopping either
-    sd = scheduler_ok() and (any(f.exists() for f in files) or _timer_active(pair))
+    installed = any(f.exists() for f in files)
+    reachable = scheduler_ok()
+    # A timer never set up needs no stopping. One that was, with systemd out of reach (ssh without a
+    # session bus), may still be loaded: say so rather than report success
+    sd = reachable and (installed or _timer_active(pair))
+    if installed and not reachable:
+        problems.append("it couldn't be stopped, because the user systemd can't be reached from here; "
+                        "it stops at your next login")
     if sd and (err := _sd("disable", "--now", f"{unit(pair)}.timer")):
         problems.append(f"stopping the timer failed ({err})")
     for f in files:
@@ -1112,18 +1118,51 @@ def run(pair: Pair, approve: str | None = None, preview: bool = False, full: boo
     go ahead only if every one of them is in that list.
     wait: how long to wait for a sync or change that is running, instead of returning "busy".
     request: the id start_run gave this run; it is recorded in the state once the sync really starts."""
-    lock = pair_lock(pair, reentrant=False, wait=wait)     # never sync in the middle of a change
+    waited = False
     try:
-        lock.__enter__()
+        lock = pair_lock(pair, reentrant=False)     # never sync in the middle of a change
+        try:
+            lock.__enter__()
+        except Busy:
+            if not wait:
+                return {**read_state(pair), "busy": True}
+            waited = True
+            lock = _wait_for_lock(pair, wait)
     except Busy:
         return {**read_state(pair), "busy": True}
     except OSError as e:
         return {**read_state(pair), "status": "error",
                 "message": f"nas-sync can't use its data folder {pair.dir} ({e.strerror}). Nothing was changed."}
     try:
+        if waited:
+            # Hours may have passed: sync the folder as it is set up now, or not at all
+            try:
+                now = next((x for x in load_pairs() if x.id == pair.id), None)
+            except SyncError as e:
+                return {"status": "skipped", "message": f"Skipped: {e}"}
+            if now is None:
+                return {"status": "skipped", "message": f"Skipped: “{pair.name}” is no longer set up."}
+            if (now.share_id, now.generation) != (pair.share_id, pair.generation):
+                return {"status": "skipped", "message": f"Skipped: “{pair.name}” was reconnected while this sync "
+                                                        "waited. What it was asked to do belongs to the old pairing."}
+            pair = now
         return _run(pair, approve, preview, full, manual, request)
     finally:
         lock.__exit__(None, None, None)
+
+
+def _wait_for_lock(pair: Pair, wait: float):
+    """Wait for the sync or change that holds the pair, listed under waiting/ so stop_run can cancel us."""
+    d = pair.dir / "waiting"
+    d.mkdir(parents=True, exist_ok=True)
+    me = d / str(os.getpid())
+    me.touch()
+    try:
+        lock = pair_lock(pair, reentrant=False, wait=wait)
+        lock.__enter__()
+        return lock
+    finally:
+        me.unlink(missing_ok=True)
 
 
 def _run(pair: Pair, approve: str | None, preview: bool, full: bool, manual: bool, request: str | None = None) -> dict:
@@ -1421,6 +1460,19 @@ def failed_requests() -> list[tuple[Pair, str]]:
 
 
 def stop_run(pair: Pair) -> None:
+    """Stop the running sync, and every requested one still waiting for it."""
+    with _requests_guard:       # stopped on purpose: not something to report as a failed start
+        for req in [r for r, v in _requests.items() if v[0].id == pair.id]:
+            _requests.pop(req)[2].unlink(missing_ok=True)
+    waiting = pair.dir / "waiting"
+    for f in (list(waiting.iterdir()) if waiting.is_dir() else []):
+        try:
+            cmd = Path(f"/proc/{int(f.name)}/cmdline").read_bytes().split(b"\0")
+            if b"run" in cmd and pair.id.encode() in cmd:       # still ours, not a reused pid
+                os.kill(int(f.name), signal.SIGTERM)
+        except (OSError, ValueError):
+            pass
+        f.unlink(missing_ok=True)
     pid = read_state(pair).get("pid")
     if pid and is_running(pair):
         try:
@@ -1446,6 +1498,7 @@ def _safe(root: str, rel: str) -> Path:
 
 
 _checked = threading.local()
+BATCH_RECHECK = 5.0     # seconds between full NAS checks during a batch
 
 
 @dataclass
@@ -1461,7 +1514,7 @@ def batch(pair: Pair, fn, items: list, progress=None, cancelled=None) -> Batch:
     need_nas(pair)
     key = (pair.remote, pair.share_id)
     outer = getattr(_checked, "key", None)
-    _checked.key = key
+    _checked.key, _checked.at = key, time.monotonic()
     try:
         out = Batch([])
         for item in items:
@@ -1479,7 +1532,13 @@ def batch(pair: Pair, fn, items: list, progress=None, cancelled=None) -> Batch:
 def need_nas(pair: Pair) -> None:
     """The NAS folder answers and is the one this pair was set up with."""
     if getattr(_checked, "key", None) == (pair.remote, pair.share_id):
-        return              # checked at the start of this batch
+        # In a batch: a full check every few seconds, and before each item at least the marker, so an
+        # unmounted share (an empty mount point) stops the batch before anything is written into it
+        if time.monotonic() - _checked.at < BATCH_RECHECK:
+            if read_marker(pair.remote) != pair.share_id:
+                raise SyncError("The NAS folder went away partway through. The rest was left as it was.")
+            return
+        _checked.at = time.monotonic()
     if not probe(os.path.join(pair.remote, MARKER)):
         raise SyncError("The NAS folder can't be reached right now.")
     if not pair.share_id or read_marker(pair.remote) != pair.share_id:

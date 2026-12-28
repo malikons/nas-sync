@@ -35,6 +35,9 @@ def main() -> int:
             if st.get("busy"):
                 print("A sync of this folder is already running.")
                 return 0
+            if st.get("status") == "skipped":       # on stderr too, so the window that asked can say why
+                print(st["message"], file=sys.stderr)
+                return 0
             print(st.get("status"), st.get("message", ""))
             if st.get("status") == "approval" and st.get("pending_id"):
                 print(f"To remove exactly these: nas-sync run {a.folder} --approve {st['pending_id']}")

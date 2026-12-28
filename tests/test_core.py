@@ -1006,3 +1006,15 @@ def test_a_batch_reports_progress_and_can_be_cancelled(w):
     res = c.batch(p, step, list(range(10)), progress=lambda done, total: seen.append((done, total)),
                   cancelled=lambda: stop["now"])
     assert res.results == [0, 1, 2] and res.cancelled and seen[-1] == (3, 10)
+
+
+def test_a_batch_stops_when_the_nas_goes_away_midway(w):
+    a, *_ = three(w); w.use("a"); p = w.pairs["a"]
+    for i in range(5): put(w.nas / f"n{i}.txt", "x")
+    def step(r):
+        if r == "n2.txt":
+            (w.nas / c.MARKER).unlink()                   # the share is unmounted: the bare mount point remains
+        return c.bring_back(p, r)
+    with pytest.raises(c.SyncError):
+        c.batch(p, step, [f"n{i}.txt" for i in range(5)])
+    assert sorted(x.name for x in a.glob("n*.txt")) == ["n0.txt", "n1.txt"]
