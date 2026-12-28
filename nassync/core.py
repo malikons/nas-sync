@@ -1490,38 +1490,50 @@ def stopped_since(pair: Pair, t: float) -> bool:
 
 
 def stop_run(pair: Pair) -> None:
-    """Stop the running sync, and every requested one still waiting for it or still starting."""
+    """Stop the running sync, and every requested one still waiting for it or still starting. The running
+    sync is signalled first; each later step is best effort, so no file problem keeps a sync going."""
+    signalled = set()
+    with _requests_guard:
+        ours = {r: v for r, v in _requests.items() if v[0].id == pair.id}
+    try:
+        pid = int(read_state(pair).get("pid") or 0)
+        if pid and is_running(pair):
+            os.kill(pid, signal.SIGTERM)
+            signalled.add(pid)
+    except (OSError, ValueError):
+        pass
     try:
         write_stop(pair)
     except OSError:
         pass                    # can't be noted (full disk): still stop what can be reached
-    signalled = set()
     with _requests_guard:       # stopped on purpose: not something to report as a failed start
-        for req in [r for r, v in _requests.items() if v[0].id == pair.id]:
-            _p, proc, log = _requests.pop(req)
-            if proc.poll() is None:
-                try:
-                    proc.terminate()     # started here: stop it even before it has reached the lock
-                    signalled.add(proc.pid)
-                except OSError:
-                    pass
+        for req in ours:
+            _requests.pop(req, None)
+    for _p, proc, log in ours.values():
+        if proc.poll() is None and proc.pid not in signalled:     # one signal per process is enough
             try:
-                log.unlink(missing_ok=True)
+                proc.terminate()     # started here: stop it even before it has reached the lock
+                signalled.add(proc.pid)
             except OSError:
                 pass
-    waiting = pair.dir / "waiting"
-    for f in (list(waiting.iterdir()) if waiting.is_dir() else []):
         try:
-            cmd = Path(f"/proc/{int(f.name)}/cmdline").read_bytes().split(b"\0")
-            if b"run" in cmd and pair.id.encode() in cmd:       # still ours, not a reused pid
-                os.kill(int(f.name), signal.SIGTERM)
+            log.unlink(missing_ok=True)
+        except OSError:
+            pass
+    try:
+        waiting = list((pair.dir / "waiting").iterdir())
+    except OSError:
+        waiting = []
+    for f in waiting:
+        try:
+            pid = int(f.name)
+            cmd = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+            if pid not in signalled and b"run" in cmd and pair.id.encode() in cmd:  # ours, not a reused pid
+                os.kill(pid, signal.SIGTERM)
         except (OSError, ValueError):
             pass
-        f.unlink(missing_ok=True)
-    pid = read_state(pair).get("pid")
-    if pid and int(pid) not in signalled and is_running(pair):     # one signal per process is enough
         try:
-            os.kill(int(pid), signal.SIGTERM)
+            f.unlink(missing_ok=True)
         except OSError:
             pass
 

@@ -1043,3 +1043,18 @@ def test_stop_works_when_the_data_folder_is_read_only(w):
         c.stop_run(p)                    # must not raise
     finally:
         os.chmod(p.dir, 0o755)
+
+
+def test_stop_signals_the_sync_even_if_its_folder_cant_be_tidied(w, monkeypatch):
+    a, *_ = three(w); w.use("a"); p = w.pairs["a"]
+    c.write_state(p, pid=424242)
+    (p.dir / "waiting").mkdir(); (p.dir / "waiting" / "1").touch()
+    killed = []
+    monkeypatch.setattr(c, "is_running", lambda pair: True)
+    monkeypatch.setattr(c.os, "kill", lambda pid, sig: killed.append(pid))
+    os.chmod(p.dir / "waiting", 0o500); os.chmod(p.dir, 0o500)
+    try:
+        c.stop_run(p)                    # nothing in the folder can be changed: must not raise
+    finally:
+        os.chmod(p.dir, 0o755); os.chmod(p.dir / "waiting", 0o755)
+    assert killed[:1] == [424242]

@@ -168,6 +168,8 @@ async def test_restoring_many_shows_progress_and_x_stops_it(home, monkeypatch):
         await until(pilot, lambda: any("Stopped after" in x for x in seen), "stopped")
         restored = len(list((nas / "Docs").glob("t*.txt")))
         assert 0 < restored < 30 and any(f"Restored {restored} items. Stopped after {restored} of 30." == x for x in seen), seen
+        await until(pilot, lambda: len(app.screen.query_one("#trash").items) == 30 - restored, "reloaded")
+        assert len(app.screen.query_one("#trash").chosen()) == 30 - restored    # the ones not reached stay marked
 
 
 @pytest.mark.asyncio
@@ -248,3 +250,37 @@ async def test_a_failed_action_keeps_its_marks_and_other_tables_keep_theirs(home
         await click(pilot, "#unold"); await until(pilot, lambda: not app.screen.acting, "restored"); await pilot.pause(0.5)
         assert app.screen.query_one("#old").marked == set()
         assert [i["path"] for i in app.screen.query_one("#trash").chosen()] == ["t0.txt", "t1.txt"]
+
+
+@pytest.mark.asyncio
+async def test_a_partial_failure_unmarks_only_what_was_done(home, monkeypatch):
+    h, nas = home; p = one_pair(h, nas)
+    for n in ("a", "b", "c"):
+        f = p.backups / f".bak.1.{n}.txt"; f.parent.mkdir(parents=True, exist_ok=True); f.write_text("old " + n)
+    real = c.restore_backup
+    monkeypatch.setattr(c, "restore_backup", lambda pair, file, path: (_ for _ in ()).throw(OSError(28, "No space left on device"))
+                        if path == "c.txt" else real(pair, file, path))
+    app = ui.NasSync()
+    async with app.run_test(size=(110, 36)) as pilot:
+        await until(pilot, lambda: mounted(app.screen, ui.Dashboard), "dashboard")
+        await pilot.press("u"); await until(pilot, lambda: mounted(app.screen, ui.Recover) and app.screen.query_one("#old").items, "recover")
+        app.screen.query_one("#tabs", TabbedContent).active = "t-old"; await pilot.pause()
+        t = app.screen.query_one("#old"); t.marked = {0, 1, 2}
+        await click(pilot, "#unold")
+        await until(pilot, lambda: not app.screen.acting, "done"); await pilot.pause(0.5)
+        assert [i["path"] for i in app.screen.query_one("#old").chosen()] == ["c.txt"]
+
+
+@pytest.mark.asyncio
+async def test_copy_unmarks_files_that_were_already_here(home, monkeypatch):
+    h, nas = home; p = one_pair(h, nas)
+    for n in ("a", "b", "c"): (nas / "Docs" / f"{n}.txt").write_text(n)
+    (h / "Docs" / "a.txt").write_text("mine")
+    app = ui.NasSync()
+    async with app.run_test(size=(110, 36)) as pilot:
+        await until(pilot, lambda: mounted(app.screen, ui.Dashboard), "dashboard")
+        await pilot.press("b"); await until(pilot, lambda: mounted(app.screen, ui.Browse) and app.screen.query_one("#files").items, "browse")
+        t = app.screen.query_one("#files"); t.marked = {0, 1, 2}
+        await pilot.press("c")
+        await until(pilot, lambda: (h / "Docs" / "c.txt").exists(), "copied"); await pilot.pause(0.5)
+        assert app.screen.query_one("#files").marked == set() and (h / "Docs" / "a.txt").read_text() == "mine"
