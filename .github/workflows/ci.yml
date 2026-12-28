@@ -1,0 +1,79 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    name: tests (Python ${{ matrix.python }}, Unison ${{ matrix.unison }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.12", "3.13", "3.14", "3.15"]
+        unison: ["2.52.1", "2.53.8", "2.54.0"]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+          allow-prereleases: true
+      - name: Install Unison ${{ matrix.unison }}
+        run: tools/ci-install-unison.sh "${{ matrix.unison }}" "$RUNNER_TEMP/unison"
+      - name: Install the locked dependencies and the test tools
+        run: |
+          python -m pip install --disable-pip-version-check --require-hashes -r requirements.lock
+          python -m pip install --disable-pip-version-check pytest pytest-asyncio
+      - name: Run the tests
+        run: |
+          export PATH="$RUNNER_TEMP/unison:$PATH"
+          unison -version
+          python -m pytest -q -ra tests
+
+  build:
+    name: reproducible build, smoke-tested on the oldest and newest Python
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v6
+        id: oldest
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-python@v6
+        id: too-old
+        with:
+          python-version: "3.11"
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+      - name: Install Unison
+        run: tools/ci-install-unison.sh 2.54.0 "$RUNNER_TEMP/unison"
+      - name: Install the locked dependencies and the test tools
+        run: |
+          python -m pip install --disable-pip-version-check --require-hashes -r requirements.lock
+          python -m pip install --disable-pip-version-check pytest pytest-asyncio
+      - name: Build tests (two builds must be identical; smoke test on 3.12 and 3.14)
+        env:
+          NAS_SYNC_BUILD_TESTS: "1"
+          NAS_SYNC_OLDEST_PYTHON: ${{ steps.oldest.outputs.python-path }}
+        run: |
+          export PATH="$RUNNER_TEMP/unison:$PATH"
+          python -m pytest -q -ra tests/test_build.py
+      - name: Build, and check that Python 3.11 is refused clearly
+        run: |
+          export PATH="$RUNNER_TEMP/unison:$PATH"
+          ./build.sh
+          python tools/smoke.py "${{ steps.too-old.outputs.python-path }}" dist/nas-sync
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nas-sync
+          path: dist/
