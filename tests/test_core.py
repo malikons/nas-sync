@@ -919,3 +919,27 @@ def test_a_link_itself_can_still_be_handled(w):
     a, *_ = three(w); w.use("a"); p = w.pairs["a"]
     os.symlink("one.txt", w.nas / "alias")
     assert c.delete_everywhere(p, ["alias"]) == 1 and (w.nas / "one.txt").exists()
+
+
+def test_unwritable_data_folder_after_a_new_pairing_gives_an_error_state(w):
+    a, *_ = three(w); w.use("a"); p = w.pairs["a"]
+    p.generation = "0123456789abcdef"            # Reconnect: the first write of this run is the reset
+    os.chmod(p.dir, 0o500)
+    try:
+        st = c.run(p)
+    finally:
+        os.chmod(p.dir, 0o755)
+    assert st["status"] == "error" and str(p.dir) in st["message"]
+
+
+def test_a_new_pairing_forgets_the_old_counts(w):
+    a, *_ = three(w); w.use("a"); p = w.pairs["a"]
+    c.write_state(p, kept=["x"] * 500, kept_count=800, stuck=["y"], stuck_count=9, failed=["z"], failed_count=7)
+    p.generation = "0123456789abcdef"
+    shutil.rmtree(w.nas); st = c.run(p)          # ends offline: no new lists are written
+    assert st["status"] == "offline"
+    assert [c.count_of(st, k) for k in ("kept", "stuck", "failed")] == [0, 0, 0]
+
+
+def test_a_count_without_its_list_means_nothing():
+    assert c.count_of({"kept": [], "kept_count": 800}, "kept") == 0

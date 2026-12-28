@@ -1000,8 +1000,9 @@ LIST_LIMIT = 500        # entries of a list kept in the state file; the full cou
 
 def count_of(st: dict, key: str) -> int:
     """How many items a state list really has: its saved count, or its length in older state files."""
+    items = st.get(key) or []
     n = st.get(f"{key}_count")
-    return n if isinstance(n, int) else len(st.get(key) or [])
+    return n if isinstance(n, int) and items else len(items)       # a count without its list is stale
 
 
 # ---------------------------------------------------------------- approvals
@@ -1112,10 +1113,7 @@ def run(pair: Pair, approve: str | None = None, preview: bool = False, full: boo
 
 def _run(pair: Pair, approve: str | None, preview: bool, full: bool, manual: bool) -> dict:
     before = read_state(pair)
-    if before.get("generation", "") != pair.generation:
-        # A new pairing: lists and approvals from an earlier one say nothing about this one
-        before = write_state(pair, generation=pair.generation, pending=[], pending_sides=[], pending_count=0,
-                             pending_id=None, preview=None, kept=[], stuck=[])
+    new_pairing = before.get("generation", "") != pair.generation
     started = time.time()
     child: list[subprocess.Popen] = []
     buf = ""
@@ -1139,6 +1137,11 @@ def _run(pair: Pair, approve: str | None, preview: bool, full: bool, manual: boo
         return st
 
     try:
+        if new_pairing:
+            # Lists, counts and approvals from an earlier pairing say nothing about this one
+            before = write_state(pair, generation=pair.generation, pending=[], pending_sides=[], pending_count=0,
+                                 pending_id=None, preview=None, kept=[], kept_count=0, stuck=[], stuck_count=0,
+                                 failed=[], failed_count=0)
         write_state(pair, phase="Checking the NAS", progress=None, pid=os.getpid(), started=started)
         approved = load_approval(pair, approve) if approve else set()
         if not version_ok(unison_version()):
