@@ -838,6 +838,7 @@ class Dashboard(Fresh, Screen):
             parts = [f"{e['up']} sent" if e["up"] else "", f"{e['down']} received" if e["down"] else "",
                      f"{e['del_local']} removed here" if e["del_local"] else "",
                      f"{e['del_remote']} removed on the NAS" if e["del_remote"] else "",
+                     f"{e.get('conflicts', 0)} changed on both sides" if e.get("conflicts") else "",
                      f"{e.get('n_failed', len(e['failed']))} failed" if e["failed"] else ""]
             t.append(", ".join(x for x in parts if x) or "none")
             t.append(f" in {e['seconds']:.0f} s\n")
@@ -922,7 +923,7 @@ class Browse(Sub):
     WATCH = ("",)       # no buttons; its keys check held()
     BINDINGS = [Binding("enter", "open", "Open folder", show=True), Binding("backspace", "up", "Up"),
                 Binding("d", "delete", "Delete everywhere"), Binding("n", "rename", "Rename everywhere"),
-                Binding("c", "copy", "Copy here")]
+                Binding("c", "copy", "Copy here"), Binding("r", "retry", "Reload")]
 
     def __init__(self, pair: Pair) -> None:
         super().__init__(pair)
@@ -951,7 +952,9 @@ class Browse(Sub):
         try:
             items = core.list_dir(self.pair, rel)
         except (SyncError, OSError) as e:
-            self.fail(e)
+            why = error_text(e)
+            self.later("load", n, lambda: self.query_one("#crumb", Static).update(Text.assemble(
+                (f"{show(self.pair.remote)}/{rel}   ", DIM), (why, BAD), ("  Press r to try again.", DIM))))
             return
 
         def done() -> None:
@@ -965,6 +968,9 @@ class Browse(Sub):
                 f"{show(self.pair.remote)}/{rel}   {plural(len(items), 'item')}" + ("" if items else ". Nothing here yet.") + ".  Enter opens a folder, Space marks several.", DIM))
             t.focus()
         self.later("load", n, done)
+
+    def action_retry(self) -> None:
+        self.load()
 
     @on(DataTable.RowSelected)
     def action_open(self) -> None:
@@ -1352,10 +1358,14 @@ class Activity(Sub):
                 t.append(title + "\n", f"bold {HI}")
                 for p in x["items"][key]:
                     t.append(f"  {sign} {show(p)}\n")
+                if x.get(key, 0) > len(x["items"][key]):          # only the first ones are kept
+                    t.append(f"  …and {x[key] - len(x['items'][key])} more\n", DIM)
         if x["failed"]:
             t.append("Failed\n", f"bold {BAD}")
             for p in x["failed"]:
                 t.append(f"  ✗ {show(p)}\n")
+            if x.get("n_failed", 0) > len(x["failed"]):
+                t.append(f"  …and {x['n_failed'] - len(x['failed'])} more\n", DIM)
         self.query_one("#hist-text", Static).update(t)
 
 

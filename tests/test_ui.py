@@ -396,3 +396,32 @@ async def test_a_sync_that_never_started_is_reported_on_any_screen(home, monkeyp
         await pilot.press("l")
         await until(pilot, lambda: any("didn't start: boom" in t for t in seen), "reported")
         await pilot.pause(2.5); assert len([t for t in seen if "boom" in t]) == 1
+
+
+@pytest.mark.asyncio
+async def test_history_shows_conflicts_and_says_when_a_list_is_cut(home, monkeypatch):
+    h, nas = home; p = one_pair(h, nas)
+    c._add_history(p, {"time": time.time(), "seconds": 3.0, "up": 450, "down": 0, "del_local": 0, "del_remote": 0,
+                       "conflicts": 2, "failed": [], "n_failed": 0,
+                       "items": {"up": [f"f{i}" for i in range(200)], "conflicts": ["a.txt", "b.txt"]}})
+    app = ui.NasSync()
+    async with app.run_test(size=(110, 36)) as pilot:
+        await until(pilot, lambda: isinstance(app.screen, ui.Dashboard), "dashboard")
+        await until(pilot, lambda: "2 changed on both sides" in str(app.screen.query_one("#detail-text", Static).render()), "summary")
+        await pilot.press("l"); await until(pilot, lambda: isinstance(app.screen, ui.Activity), "log")
+        await until(pilot, lambda: "and 250 more" in str(app.screen.query_one("#hist-text", Static).render()), "cut list")
+
+
+@pytest.mark.asyncio
+async def test_browse_can_try_again_after_a_failure(home, monkeypatch):
+    h, nas = home; p = one_pair(h, nas); (nas / "Docs" / "x.txt").write_text("x")
+    real = c.list_dir; broken = {"on": True}
+    monkeypatch.setattr(c, "list_dir", lambda *a: (_ for _ in ()).throw(c.SyncError("The NAS isn't reachable.")) if broken["on"] else real(*a))
+    app = ui.NasSync()
+    async with app.run_test(size=(110, 36)) as pilot:
+        await until(pilot, lambda: isinstance(app.screen, ui.Dashboard), "dashboard")
+        await pilot.press("b"); await until(pilot, lambda: isinstance(app.screen, ui.Browse), "browse")
+        crumb = lambda: str(app.screen.query_one("#crumb", Static).render())
+        await until(pilot, lambda: "isn't reachable" in crumb() and "r to try again" in crumb(), "failure shown")
+        broken["on"] = False; await pilot.press("r")
+        await until(pilot, lambda: app.screen.query_one("#files").items, "loaded on retry")
