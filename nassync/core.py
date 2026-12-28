@@ -1132,7 +1132,7 @@ def run(pair: Pair, approve: str | None = None, preview: bool = False, full: boo
     request: the id start_run gave this run; it is recorded in the state once the sync really starts."""
     waited = False
     try:
-        asked = stop_count(pair)    # a Stop after this point cancels this run, if it has to wait
+        asked = checked_stop_count(pair)  # a Stop after this point cancels this run, if it has to wait
     except (OSError, ValueError):
         asked = None                # can't tell: if it has to wait, it doesn't go ahead afterwards
     try:
@@ -1496,13 +1496,43 @@ def stop_count(pair: Pair) -> int:
         return 0
 
 
+def _waiting_counts(pair: Pair) -> list[int]:
+    out = []
+    try:
+        for f in (pair.dir / "waiting").iterdir():
+            try:
+                out.append(int(f.read_text()))
+            except (OSError, ValueError):
+                pass
+    except OSError:
+        pass
+    return out
+
+
 def write_stop(pair: Pair) -> int:
     """Count a stop, so a requested sync asked for before it, and only getting the folder later, doesn't go
     ahead. Under a lock, so two stops at once count twice. Returns the new count."""
+    return _stop_count(pair, bump=True)
+
+
+def checked_stop_count(pair: Pair) -> int:
+    """The stop count, repaired first if it makes no sense."""
+    return _stop_count(pair, bump=False)
+
+
+def _stop_count(pair: Pair, bump: bool) -> int:
+    """A count file that makes no sense (cut short by a crash) is replaced by one above every waiting run's
+    count: that cancels those runs, the safe side, and the count works again from there."""
     pair.dir.mkdir(parents=True, exist_ok=True)
     with open(pair.dir / "stopped.lock", "a") as f:
         fcntl.flock(f, fcntl.LOCK_EX)
-        n = stop_count(pair) + 1
+        try:
+            n = stop_count(pair)
+            if not bump:
+                return n
+            n += 1
+        except ValueError:
+            n = max([0, *_waiting_counts(pair)]) + 1
         write_atomic(pair.dir / "stopped", f"{n}\n")
         return n
 
@@ -1514,7 +1544,7 @@ def stop_run(pair: Pair) -> None:
     with _requests_guard:       # the requests made before Stop was pressed are the ones it stops
         mine = [r for r, v in _requests.items() if v[0].id == pair.id]
     try:
-        target = stop_count(pair) + 1   # waiters asked under an older count are this Stop's to cancel
+        target = checked_stop_count(pair) + 1     # waiters asked under an older count are ours
     except (OSError, ValueError):
         target = None                   # can't tell: cancel every waiter (Stop means stop)
     try:

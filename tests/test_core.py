@@ -1173,12 +1173,14 @@ def test_two_stops_at_once_count_twice(w):
 
 def test_an_unreadable_stop_count_is_never_a_reset(w, monkeypatch):
     a, *_ = three(w); w.use("a"); p = w.pairs["a"]
-    (p.dir / "stopped").write_text("garbled")
+    (p.dir / "waiting").mkdir(); (p.dir / "waiting" / "777").write_text("41\n")   # a run asked under 41
+    (p.dir / "stopped").write_text("")   # cut short by a crash
     with pytest.raises(ValueError):
         c.stop_count(p)
-    with pytest.raises(ValueError):
-        c.write_stop(p)                  # refuses rather than starting again at 1
-    assert (p.dir / "stopped").read_text() == "garbled"
+    assert c.write_stop(p) == 42         # above every waiting run: they are cancelled, not spared by a reset
+    assert c.stop_count(p) == 42 and c.write_stop(p) == 43           # and it works again from there
+    (p.dir / "stopped").write_text("garbled")
+    assert c.checked_stop_count(p) == 42                    # a run starting repairs it the same way
 
 
 def test_stop_without_a_note_still_spares_newer_waiters(w, monkeypatch):
