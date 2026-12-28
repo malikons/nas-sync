@@ -47,6 +47,13 @@ def when(t: float) -> str:
     return datetime.fromtimestamp(t).strftime("%d %b %Y %H:%M")
 
 
+def error_text(e: Exception) -> str:
+    """A SyncError's message, or an OS error's reason and the file it concerns."""
+    if isinstance(e, SyncError) or not isinstance(e, OSError):
+        return str(e)
+    return f"{e.strerror or e}" + (f" ({e.filename})" if e.filename else "")
+
+
 def plural(n: int, one: str, many: str | None = None) -> str:
     return f"{n} {one if n == 1 else many or one + 's'}"
 
@@ -218,8 +225,7 @@ class Sub(Screen):
         self.app.pop_screen()
 
     def fail(self, e: Exception) -> None:
-        text = str(e) if isinstance(e, SyncError) else f"{getattr(e, 'strerror', None) or e}"
-        self.app.call_from_thread(self.notify, text, severity="error", timeout=10, markup=False)
+        self.app.call_from_thread(self.notify, error_text(e), severity="error", timeout=10, markup=False)
 
     def say(self, text: str) -> None:
         self.app.call_from_thread(self.notify, text, timeout=6, markup=False)
@@ -839,10 +845,13 @@ class Dashboard(Screen):
             p.paused = not p.paused
         try:
             p = core.change_pair(cur.id, flip)
-        except SyncError as e:
-            self.app.call_from_thread(self.notify, str(e), severity="error", markup=False)
+        except (SyncError, OSError) as e:
+            self.app.call_from_thread(self.notify, error_text(e), severity="error", markup=False)
             return
-        warn = core.apply_schedule(p)
+        try:
+            warn = core.apply_schedule(p)
+        except OSError as e:
+            warn = f"The timer couldn't be updated ({error_text(e)}). Open Settings and save to try again."
         self.app.call_from_thread(self.reload)
         if warn:
             self.app.call_from_thread(self.notify, warn, severity="warning", timeout=12, markup=False)
@@ -1369,8 +1378,8 @@ class Settings(Sub):
                     setattr(cur, k, getattr(p, k))
             try:
                 saved = core.change_pair(p.id, edit)
-            except SyncError as e:
-                self.query_one("#rule-err", Static).update(Text(str(e)))
+            except (SyncError, OSError) as e:
+                self.query_one("#rule-err", Static).update(Text(error_text(e)))
                 return
             self._apply(saved)
         if was and not p.protect and kept:
@@ -1383,7 +1392,10 @@ class Settings(Sub):
 
     @work(thread=True)
     def _apply(self, p: Pair) -> None:
-        warn = core.apply_schedule(p)
+        try:
+            warn = core.apply_schedule(p)
+        except OSError as e:
+            warn = f"Saved, but the timer couldn't be updated ({error_text(e)}). Save again to retry."
         self.say(warn or "Saved.")
         self.app.call_from_thread(self.app.pop_screen)
 
@@ -1425,17 +1437,36 @@ class Settings(Sub):
     def _remove(self) -> None:
         def go(yes: bool | None) -> None:
             if yes:
-                core.stop_run(self.pair)
-                warn = core.remove_schedule(self.pair)
-                if warn:
-                    self.app.notify(warn, severity="warning", timeout=12, markup=False)
-
-                def drop(pairs: list[Pair]) -> None:
-                    pairs[:] = [x for x in pairs if x.id != self.pair.id]
-                core.update_pairs(drop)
-                self.app.pop_screen()
+                self.query_one("#remove", Button).disabled = True
+                self._do_remove()
         self.app.push_screen(Ask(f"Stop syncing “{self.pair.name}”?", "Both folders and all their files stay where they are. They just no "
                                  "longer follow each other.", "Stop syncing", danger=True), go)
+
+
+    @work(thread=True, exclusive=True, group="remove")
+    def _do_remove(self) -> None:
+        # The settings first: if they can't be saved, nothing else changes and the folder keeps syncing
+        def drop(pairs: list[Pair]) -> None:
+            pairs[:] = [x for x in pairs if x.id != self.pair.id]
+        try:
+            core.update_pairs(drop)
+        except (SyncError, OSError) as e:
+            self.fail(e)
+            self.app.call_from_thread(lambda: setattr(self.query_one("#remove", Button), "disabled", False))
+            return
+        warn = None
+        try:
+            core.stop_run(self.pair)
+            warn = core.remove_schedule(self.pair)
+        except OSError as e:
+            warn = f"The timer wasn't removed cleanly ({error_text(e)}). It can't sync this folder any more."
+
+        def done() -> None:
+            if warn:
+                self.app.notify(warn, severity="warning", timeout=12, markup=False)
+            if self.app.screen is self:
+                self.app.pop_screen()
+        self.app.call_from_thread(done)
 
 
 # ------------------------------------------------------------------ health

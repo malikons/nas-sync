@@ -247,3 +247,46 @@ async def test_screens_follow_a_finished_sync_and_wait_for_a_running_one(home, m
         seen = []; monkeypatch.setattr(app.screen, "notify", lambda text, **k: seen.append(text))
         await pilot.press("n"); await pilot.pause(0.2)
         assert not isinstance(app.screen, ui.AskText) and any("sync of this folder is running" in t for t in seen)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("err", [c.SyncError("The settings are in use elsewhere."), PermissionError(13, "Permission denied")])
+async def test_settings_errors_are_shown_not_crashes(home, monkeypatch, err):
+    h, nas = home; p = one_pair(h, nas); c.apply_schedule(p)
+    seen = []
+    app = ui.NasSync()
+
+    def boom(*a, **k):
+        raise err
+    async with app.run_test(size=(110, 36)) as pilot:
+        monkeypatch.setattr(app, "notify", lambda text, **k: seen.append(text))
+        await until(pilot, lambda: isinstance(app.screen, ui.Dashboard), "dashboard")
+        monkeypatch.setattr(app.screen, "notify", lambda text, **k: seen.append(text))
+        monkeypatch.setattr(c, "change_pair", boom); monkeypatch.setattr(c, "update_pairs", boom)
+        await pilot.press("p"); await until(pilot, lambda: seen, "pause refused")
+        assert not c.load_pairs()[0].paused
+        await pilot.press("e"); await until(pilot, lambda: isinstance(app.screen, ui.Settings), "settings")
+        monkeypatch.setattr(app.screen, "notify", lambda text, **k: seen.append(text))
+        await pilot.press("ctrl+s"); await pilot.pause(0.3)
+        assert isinstance(app.screen, ui.Settings) and str(app.screen.query_one("#rule-err", Static).render())
+        seen.clear(); await click(pilot, "#remove"); await click(pilot, "#yes")
+        await until(pilot, lambda: seen, "remove refused")
+        assert app.is_running and [x.id for x in c.load_pairs()] == ["docs"]
+        assert (c.units_dir() / "nas-sync-docs.timer").exists()       # nothing half-done: the timer stays
+        monkeypatch.undo()
+
+
+@pytest.mark.asyncio
+async def test_timer_write_failure_after_saving_settings_is_a_warning(home, monkeypatch):
+    h, nas = home; p = one_pair(h, nas)
+    seen = []
+    app = ui.NasSync()
+    async with app.run_test(size=(110, 36)) as pilot:
+        monkeypatch.setattr(app, "notify", lambda text, **k: seen.append(text))
+        await until(pilot, lambda: isinstance(app.screen, ui.Dashboard), "dashboard")
+        monkeypatch.setattr(c, "apply_schedule", lambda p: (_ for _ in ()).throw(PermissionError(13, "Permission denied")))
+        await pilot.press("e"); await until(pilot, lambda: isinstance(app.screen, ui.Settings), "settings")
+        monkeypatch.setattr(app.screen, "notify", lambda text, **k: seen.append(text))
+        await pilot.press("ctrl+s")
+        await until(pilot, lambda: isinstance(app.screen, ui.Dashboard), "back on the dashboard")
+        assert app.is_running and any("Permission denied" in t for t in seen), seen
