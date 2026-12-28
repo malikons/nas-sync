@@ -1,5 +1,5 @@
 """Timers: every systemctl step is checked, and a paused folder never syncs from its timer."""
-import os, subprocess, sys
+import os, subprocess, sys, time
 from pathlib import Path
 import pytest
 sys.path.insert(0, str(Path(__file__).parents[1]))
@@ -112,3 +112,26 @@ def test_awkward_source_path_survives_the_unit_file(p, monkeypatch):
     monkeypatch.setattr(c, "source_dir", lambda: odd); monkeypatch.delenv("PYTHONPATH", raising=False)
     c.apply_schedule(p)
     assert unit_command(p)[1] == {"PYTHONPATH": str(odd)}
+
+
+def test_next_syncs_come_from_systemd(monkeypatch):
+    a, b, c_ = (c.Pair(id=i, name=i, local=f"/l/{i}", remote=f"/r/{i}") for i in ("a", "b", "c"))
+    c.systemctl("start", "nas-sync-a.timer"); c.systemctl("start", "nas-sync-b.timer")
+    monkeypatch.setenv("FAKE_TIMER_REALTIME", "@1798500000")
+    got = c.next_syncs([a, b, c_])
+    assert got == {"a": 1798500000.0, "b": 1798500000.0, "c": None}         # c's timer isn't running
+    monkeypatch.setenv("FAKE_TIMER_REALTIME", "")
+    monkeypatch.setenv("FAKE_TIMER_MONOTONIC", "0")
+    assert c.next_syncs([a]) == {"a": 0.0}            # running, no time yet: during its own sync
+    mono = time.monotonic() + 3 * 3600 + 25 * 60 + 1.5
+    h, rest = divmod(mono, 3600); m, s = divmod(rest, 60)
+    monkeypatch.setenv("FAKE_TIMER_MONOTONIC", f"{int(h // 24)}d {int(h % 24)}h {int(m)}min {s:.6f}s")
+    assert abs(c.next_syncs([a])["a"] - (time.time() + 3 * 3600 + 25 * 60 + 1.5)) < 2
+    monkeypatch.setenv("FAKE_SYSTEMCTL_FAIL", "show")
+    assert c.next_syncs([a]) is None                                     # systemd can't tell: unknown
+
+
+@pytest.mark.parametrize("text, secs", [("0", None), ("infinity", None), ("", None), ("5min", 300.0),
+                                        ("1w 2d 3h", 788400.0), ("250ms", 0.25), ("1y 1month", 34187400.0)])
+def test_timespans(text, secs):
+    assert c._timespan(text) == secs

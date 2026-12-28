@@ -193,3 +193,57 @@ async def test_review_says_when_a_list_is_shortened(home):
         await pilot.press("r"); await until(pilot, lambda: app.screen.query_one("#kept").items, "kept")
         assert "first 500 of 600" in str(app.screen.query_one("#kept-lead", Static).render())
         assert "first 1 of 3" in str(app.screen.query_one("#problems-lead", Static).render())
+
+
+def cell(app, pid, col):
+    return str(app.screen.query_one("#folders-table").get_cell(pid, col))
+
+
+@pytest.mark.asyncio
+async def test_next_sync_comes_from_the_timer(home, monkeypatch):
+    h, nas = home; p = one_pair(h, nas)
+    app = ui.NasSync()
+    async with app.run_test(size=(110, 36)) as pilot:
+        await until(pilot, lambda: isinstance(app.screen, ui.Dashboard), "dashboard")
+        await until(pilot, lambda: cell(app, "docs", "Next sync") == "not scheduled", "timer off")
+        c.apply_schedule(p); monkeypatch.setenv("FAKE_TIMER_REALTIME", f"@{int(time.time()) + 7 * 60 + 30}")
+        app.screen.check_timers()
+        await until(pilot, lambda: cell(app, "docs", "Next sync") == "in 8 min", "timer time")
+        c.write_state(p, status="ok", finished=time.time())
+        monkeypatch.setenv("FAKE_SYSTEMCTL_FAIL", "show"); app.screen.check_timers()       # systemd can't tell
+        await until(pilot, lambda: cell(app, "docs", "Next sync") == f"about in {p.interval} min", "estimate")
+
+
+@pytest.mark.asyncio
+async def test_screens_follow_a_finished_sync_and_wait_for_a_running_one(home, monkeypatch):
+    h, nas = home; p = one_pair(h, nas)
+    running = {"on": False}
+    monkeypatch.setattr(c, "is_running", lambda pair: running["on"])
+    app = ui.NasSync()
+    async with app.run_test(size=(110, 36)) as pilot:
+        await until(pilot, lambda: isinstance(app.screen, ui.Dashboard), "dashboard")
+        await pilot.press("r"); await until(pilot, lambda: isinstance(app.screen, ui.Review), "review")
+        assert not app.screen.query_one("#kept").items
+        c.write_state(p, status="ok", kept=["gone.txt"], kept_count=1, finished=time.time() + 5)
+        await until(pilot, lambda: app.screen.query_one("#kept").items, "refreshed after the sync")
+        assert not app.screen.query_one("#bring", Button).disabled
+        running["on"] = True
+        await until(pilot, lambda: app.screen.query_one("#bring", Button).disabled, "held while syncing")
+        assert "sync of this folder is running" in str(app.screen.query_one("#sub-note", Static).render())
+        running["on"] = False
+        await until(pilot, lambda: not app.screen.query_one("#bring", Button).disabled, "free again")
+        await pilot.press("escape"); await pilot.press("u")
+        await until(pilot, lambda: isinstance(app.screen, ui.Recover), "recover")
+        put = nas / "Docs" / c.TRASH / "2026-12-28_201500_host" / "t.txt"; put.parent.mkdir(parents=True); put.write_text("t")
+        c.write_state(p, status="ok", finished=time.time() + 10)
+        await until(pilot, lambda: app.screen.query_one("#trash").items, "recover refreshed")
+        running["on"] = True
+        await until(pilot, lambda: app.screen.query_one("#untrash", Button).disabled, "recover held")
+        running["on"] = False
+        (nas / "Docs" / "x.txt").write_text("x")
+        await pilot.press("escape"); await pilot.press("b")
+        await until(pilot, lambda: isinstance(app.screen, ui.Browse) and app.screen.query_one("#files").items, "browse")
+        running["on"] = True; await pilot.pause(1.5)
+        seen = []; monkeypatch.setattr(app.screen, "notify", lambda text, **k: seen.append(text))
+        await pilot.press("n"); await pilot.pause(0.2)
+        assert not isinstance(app.screen, ui.AskText) and any("sync of this folder is running" in t for t in seen)

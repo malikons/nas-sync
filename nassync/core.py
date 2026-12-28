@@ -557,6 +557,50 @@ def _timer_active(pair: Pair) -> bool:
     return systemctl("is-active", "--quiet", f"{unit(pair)}.timer").returncode == 0
 
 
+_SPAN_UNITS = {"y": 31557600, "month": 2629800, "w": 604800, "d": 86400, "h": 3600, "min": 60, "s": 1,
+               "ms": 1e-3, "us": 1e-6, "μs": 1e-6}
+
+
+def _timespan(text: str) -> float | None:
+    """Seconds in a systemd time span such as "1d 7h 27min 59.425861s"; None for 0, infinity or nonsense."""
+    parts = re.findall(r"(\d+(?:\.\d+)?)\s*([a-zμ]+)", text.strip())
+    if not parts or "".join(n + u for n, u in parts) != re.sub(r"\s+", "", text.strip()) \
+            or any(u not in _SPAN_UNITS for _, u in parts):
+        return None
+    secs = sum(float(n) * _SPAN_UNITS[u] for n, u in parts)
+    return secs or None
+
+
+def next_syncs(pairs: list[Pair]) -> dict[str, float | None] | None:
+    """When systemd will next start each folder's timer, as a time; 0.0 if the timer runs but has no time
+    yet (while its sync runs); None for a folder whose timer isn't running. None in place of the whole
+    answer if systemd can't tell (no user systemd, too old)."""
+    if not pairs:
+        return {}
+    r = systemctl("show", *[f"{unit(p)}.timer" for p in pairs], "-p", "Id", "-p", "ActiveState",
+                  "-p", "NextElapseUSecRealtime", "-p", "NextElapseUSecMonotonic", "--timestamp=unix", timeout=10)
+    if r.returncode:
+        return None
+    blocks: dict[str, dict] = {}
+    for chunk in r.stdout.split("\n\n"):
+        props = dict(line.split("=", 1) for line in chunk.splitlines() if "=" in line)
+        if props.get("Id"):
+            blocks[props["Id"]] = props
+    out: dict[str, float | None] = {}
+    for p in pairs:
+        b = blocks.get(f"{unit(p)}.timer", {})
+        when = []
+        if b.get("ActiveState") == "active":
+            real = b.get("NextElapseUSecRealtime", "")
+            if re.fullmatch(r"@\d+", real) and int(real[1:]) > 0:
+                when.append(float(real[1:]))
+            mono = _timespan(b.get("NextElapseUSecMonotonic", ""))
+            if mono:
+                when.append(time.time() + mono - time.monotonic())
+        out[p.id] = min(when) if when else 0.0 if b.get("ActiveState") == "active" else None
+    return out
+
+
 def apply_schedule(pair: Pair) -> str | None:
     """Create or update the timer and check that systemd did what was asked.
     Returns a warning saying what didn't work, or None if all is well."""

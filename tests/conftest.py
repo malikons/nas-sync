@@ -145,6 +145,14 @@ case $cmd in
   stop) for u; do grep -vx "$u" "$state" > "$state.t"; mv "$state.t" "$state"; done ;;
   disable) [ -n "$now" ] && for u; do grep -vx "$u" "$state" > "$state.t"; mv "$state.t" "$state"; done ;;
   is-active) grep -qx "$1" "$state" || exit 3 ;;
+  show) for u; do
+          case $u in *.timer|*.service) ;; *) continue ;; esac
+          echo "Id=$u"
+          if grep -qx "$u" "$state"; then echo "ActiveState=active"; else echo "ActiveState=inactive"; fi
+          echo "NextElapseUSecRealtime=$FAKE_TIMER_REALTIME"
+          echo "NextElapseUSecMonotonic=${FAKE_TIMER_MONOTONIC:-0}"
+          echo
+        done ;;
 esac
 exit 0
 """
@@ -170,7 +178,8 @@ def host_guard(tmp_path_factory, monkeypatch):
     log = base / "host.log"
     monkeypatch.setenv("NAS_SYNC_TEST_HOSTLOG", str(log))
     monkeypatch.setenv("PATH", f"{fake}:{os.environ.get('PATH', '')}")
-    monkeypatch.delenv("FAKE_SYSTEMCTL_FAIL", raising=False)
+    for var in ("FAKE_SYSTEMCTL_FAIL", "FAKE_TIMER_REALTIME", "FAKE_TIMER_MONOTONIC"):
+        monkeypatch.delenv(var, raising=False)
     for var in ("DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR", "DISPLAY", "WAYLAND_DISPLAY"):
         monkeypatch.delenv(var, raising=False)
     home = base / "home"

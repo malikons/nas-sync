@@ -149,16 +149,70 @@ class Sub(Screen):
     """Shared behaviour of the screens that open from the dashboard."""
     BINDINGS = [Binding("escape", "back", "Back")]
     heading = ""
+    # Screens that change the folder: they reload when a sync finishes, and hold these buttons while a
+    # sync of the folder runs or one of their own changes is under way.
+    WATCH: tuple[str, ...] = ()
+    BUSY_NOTE = "A sync of this folder is running. Changes wait until it has finished."
 
     def __init__(self, pair: Pair | None = None) -> None:
         super().__init__()
         self.pair = pair
+        self.syncing = False
+        self.acting = False
+        self._finished = None
 
     def top(self, extra: str = "") -> ComposeResult:
         t = Text(self.heading, "bold")
         if self.pair:
             t.append(f"  {self.pair.name}", DIM)
         yield Static(t, classes="titlebar")
+        if self.WATCH:
+            yield Static(id="sub-note", classes="note")
+
+    def on_mount(self) -> None:
+        if self.WATCH and self.pair:
+            self._finished = core.read_state(self.pair).get("finished", 0)
+            self.syncing = core.is_running(self.pair)
+            self.gate()
+            self.set_interval(1, self._watch)
+
+    def _watch(self) -> None:
+        if self.app.screen is not self:         # a question is open: change nothing under it
+            return
+        busy = core.is_running(self.pair)
+        if busy != self.syncing:
+            self.syncing = busy
+            if busy:
+                self.gate()
+            else:
+                self.load()                     # recomputes which buttons apply, then gates
+        finished = core.read_state(self.pair).get("finished", 0)
+        if finished != self._finished:
+            self._finished = finished
+            self.load()
+
+    def held(self) -> bool:
+        """True, after saying why, if a change must wait."""
+        if self.syncing or core.is_running(self.pair):
+            self.notify(self.BUSY_NOTE, markup=False)
+            return True
+        if self.acting:
+            self.notify("The last change is still under way.", markup=False)
+            return True
+        return False
+
+    def gate(self) -> None:
+        """Hold the WATCH buttons while a sync runs or a change of ours is under way. Call after each load."""
+        hold = self.syncing or self.acting
+        for b in self.WATCH:
+            if hold:
+                self.query_one(b, Button).disabled = True
+        note = self.query_one("#sub-note", Static)
+        note.display = self.syncing
+        note.update(Text(self.BUSY_NOTE, WARN))
+
+    def load(self) -> None:
+        pass
 
     def action_back(self) -> None:
         self.app.pop_screen()
@@ -605,6 +659,7 @@ class Dashboard(Screen):
         self.want = select
         self.conflicts: dict[str, int] = {}
         self.seen: dict[str, float] = {}
+        self.next_at: dict[str, float | None] | None = None      # from systemd; None: it can't tell
 
     def compose(self) -> ComposeResult:
         yield Static(id="bar", classes="titlebar")
@@ -620,6 +675,7 @@ class Dashboard(Screen):
             t.add_column(col, key=col)
         self.reload()
         self.set_interval(1, self.refresh_rows)
+        self.set_interval(30, self.check_timers)
         t.focus()
 
     def on_screen_resume(self) -> None:
@@ -644,6 +700,7 @@ class Dashboard(Screen):
         i = next((i for i, p in enumerate(self.pairs) if p.id == keep), 0)
         t.move_cursor(row=i)
         self.seen.clear()
+        self.check_timers()
         self.refresh_rows()
 
     @property
@@ -660,8 +717,11 @@ class Dashboard(Screen):
             st = core.read_state(p)
             states[p.id] = st = {**st, "running": core.is_running(p)}
             if self.seen.get(p.id) != st.get("finished", 0):
+                fresh = p.id not in self.seen
                 self.seen[p.id] = st.get("finished", 0)
                 self.count_conflicts(p)
+                if not fresh:
+                    self.check_timers()         # the timer counts again from the end of a sync
             todo = self.todo(p, st)
             vals = (Text(p.name, "bold"), self.status(p, st), ago(st.get("last_ok")), self.next_time(p, st),
                     Text(str(todo), f"bold {WARN}") if todo else Text("nothing", DIM))
@@ -676,6 +736,15 @@ class Dashboard(Screen):
         self.query_one("#bar", Static).update(Text.assemble(("NAS Sync", "bold"), ("  " + ", ".join(bits), DIM)))
         if self.current:
             self.draw_detail(self.current, states[self.current.id])
+
+    @work(thread=True, exclusive=True, group="timers")
+    def check_timers(self) -> None:
+        got = core.next_syncs(list(self.pairs))
+
+        def done() -> None:
+            self.next_at = got
+            self.refresh_rows()
+        self.app.call_from_thread(done)
 
     @work(thread=True, group="conflicts")
     def count_conflicts(self, p: Pair) -> None:
@@ -698,14 +767,19 @@ class Dashboard(Screen):
                 "offline": Text("○ NAS offline", WARN), "stopped": Text("■ Stopped", DIM)}.get(
                     st.get("status"), Text("○ Not synced yet", DIM))
 
-    @staticmethod
-    def next_time(p: Pair, st: dict) -> str:
+    def next_time(self, p: Pair, st: dict) -> str | Text:
         if p.paused:
             return "paused"
         if st["running"]:
             return "now"
-        left = (st.get("finished") or 0) + p.interval * 60 - time.time()
-        return f"in {int(left // 60) + 1} min" if left > 0 else "soon"
+        if self.next_at is not None and p.id in self.next_at:      # what systemd will actually do
+            at = self.next_at[p.id]
+            if at is None:
+                return Text("not scheduled", WARN)
+            left = at - time.time()
+            return f"in {int(left // 60) + 1} min" if left > 0 and at else "soon"
+        left = (st.get("finished") or 0) + p.interval * 60 - time.time()       # systemd can't tell: estimate
+        return f"about in {int(left // 60) + 1} min" if left > 0 else "soon"
 
     def draw_detail(self, p: Pair, st: dict) -> None:
         t = Text()
@@ -801,6 +875,7 @@ class Dashboard(Screen):
 # ------------------------------------------------------------------ browse the NAS
 class Browse(Sub):
     heading = "Browse NAS"
+    WATCH = ("",)       # no buttons; its keys check held()
     BINDINGS = [Binding("enter", "open", "Open folder", show=True), Binding("backspace", "up", "Up"),
                 Binding("d", "delete", "Delete everywhere"), Binding("n", "rename", "Rename everywhere"),
                 Binding("c", "copy", "Copy here")]
@@ -817,6 +892,11 @@ class Browse(Sub):
 
     def on_mount(self) -> None:
         self.load()
+
+    def gate(self) -> None:
+        note = self.query_one("#sub-note", Static)
+        note.display = self.syncing
+        note.update(Text(self.BUSY_NOTE, WARN))
 
     def load(self) -> None:
         self.query_one("#crumb", Static).update(Text(f"{show(self.pair.remote)}/{self.rel}   loading…", DIM))
@@ -856,7 +936,7 @@ class Browse(Sub):
 
     def action_delete(self) -> None:
         got = self.query_one(PickTable).chosen()
-        if not got:
+        if not got or self.held():
             return
         names = "\n".join("• " + show(g["path"]) + ("/" if g["dir"] else "") for g in got[:12])
         more = f"\n…and {len(got) - 12} more" if len(got) > 12 else ""
@@ -883,7 +963,7 @@ class Browse(Sub):
 
     def action_rename(self) -> None:
         t = self.query_one(PickTable)
-        if not t.items:
+        if not t.items or self.held():
             return
         it = t.items[t.cursor_row]
 
@@ -906,6 +986,8 @@ class Browse(Sub):
 
     def action_copy(self) -> None:
         got = [g for g in self.query_one(PickTable).chosen() if not g["here"] or g["dir"]]
+        if got and self.held():
+            return
         if got:
             self._copy([g["path"] for g in got])
         else:
@@ -926,6 +1008,7 @@ class Browse(Sub):
 # ------------------------------------------------------------------ review
 class Review(Sub):
     heading = "Review"
+    WATCH = ("#putback", "#approve", "#keepcur", "#usecopy", "#bring", "#everywhere")
 
     def compose(self) -> ComposeResult:
         yield from self.top()
@@ -999,6 +1082,7 @@ class Review(Sub):
             self.query_one(b, Button).disabled = not (pend and self.pending_id)
         for b in ("#bring", "#everywhere"):
             self.query_one(b, Button).disabled = not st.get("kept")
+        self.gate()
         self._conflicts(first, bool(pend), bool(st.get("kept")))
 
     @work(thread=True, exclusive=True, group="load")
@@ -1012,13 +1096,21 @@ class Review(Sub):
                 f"{when(i['mtime'])}, {size_text(i['size'])}"))
             for b in ("#keepcur", "#usecopy"):
                 self.query_one(b, Button).disabled = not items
+            self.gate()
             if first:
                 tab = "t-delete" if pend else "t-conflicts" if items else "t-kept" if kept else "t-conflicts"
                 self.query_one("#tabs", TabbedContent).active = tab
         self.app.call_from_thread(done)
 
-    @work(thread=True, group="act")
     def act(self, text: str, fn, sync: tuple | None = ()) -> None:
+        if self.held():
+            return
+        self.acting = True
+        self.gate()
+        self._act(text, fn, sync)
+
+    @work(thread=True, group="act")
+    def _act(self, text: str, fn, sync: tuple | None) -> None:
         try:
             more = fn()
             if isinstance(more, str):       # fn says what actually happened
@@ -1030,7 +1122,11 @@ class Review(Sub):
         else:
             self.say(text)
             time.sleep(1.5)
-        self.app.call_from_thread(self.load)
+        self.app.call_from_thread(self.done_acting)
+
+    def done_acting(self) -> None:
+        self.acting = False
+        self.load()
 
     @on(Button.Pressed)
     def pressed(self, e: Button.Pressed) -> None:
@@ -1080,6 +1176,7 @@ class Review(Sub):
 # ------------------------------------------------------------------ recover
 class Recover(Sub):
     heading = "Recover"
+    WATCH = ("#untrash", "#empty", "#unold")
 
     def compose(self) -> ComposeResult:
         yield from self.top()
@@ -1118,10 +1215,18 @@ class Recover(Sub):
             for b in ("#untrash", "#empty"):
                 self.query_one(b, Button).disabled = not trash
             self.query_one("#unold", Button).disabled = not old
+            self.gate()
         self.app.call_from_thread(done)
 
-    @work(thread=True, group="act")
     def act(self, text: str, fn, sync: bool = True) -> None:
+        if self.held():
+            return
+        self.acting = True
+        self.gate()
+        self._act(text, fn, sync)
+
+    @work(thread=True, group="act")
+    def _act(self, text: str, fn, sync: bool) -> None:
         try:
             fn()
             if sync:
@@ -1130,7 +1235,11 @@ class Recover(Sub):
             self.fail(e)
         else:
             self.say(text)
-        self.app.call_from_thread(self.load)
+        self.app.call_from_thread(self.done_acting)
+
+    def done_acting(self) -> None:
+        self.acting = False
+        self.load()
 
     @on(Button.Pressed)
     def pressed(self, e: Button.Pressed) -> None:
@@ -1370,6 +1479,7 @@ class NasSync(App):
     .hint { color: $secondary; margin-bottom: 1; }
     .err { color: $error; margin-top: 1; }
     .crumb { height: 2; padding: 0 2; margin-top: 1; }
+    .note { height: auto; padding: 0 2; }
     .buttons { height: 3; margin-top: 1; }
     .buttons Button { margin-right: 2; }
     .form { padding: 1 2; }
