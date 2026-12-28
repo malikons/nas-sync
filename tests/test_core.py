@@ -1112,3 +1112,26 @@ def test_stop_leaves_requests_made_after_it_alone(w, monkeypatch):
     monkeypatch.setattr(c, "write_stop", stop_and_a_new_request_arrives)
     c.stop_run(p)
     assert before.stopped and not after.stopped and "new" in c._requests and "old" not in c._requests
+
+
+def test_an_item_that_cant_be_checked_is_not_counted_as_trashed(w, monkeypatch):
+    a, *_ = three(w); w.use("a"); p = w.pairs["a"]
+    put(w.nas / "x.txt", "x"); put(w.nas / "y.txt", "y")
+    real = c.os.lstat
+    monkeypatch.setattr(c.os, "lstat", lambda path, *a, **k: (_ for _ in ()).throw(OSError(116, "Stale file handle"))
+                        if str(path).endswith("y.txt") else real(path, *a, **k))
+    moved = []
+    with pytest.raises(OSError):
+        c.delete_everywhere(p, ["x.txt", "y.txt"], moved=moved.append)
+    assert "y.txt" not in moved and (w.nas / "y.txt").exists()
+
+
+def test_stop_spares_a_request_waiting_since_after_it(w, monkeypatch):
+    a, *_ = three(w); w.use("a"); p = w.pairs["a"]
+    (p.dir / "waiting").mkdir()
+    f = p.dir / "waiting" / str(os.getpid()); f.touch()
+    os.utime(f, (time.time() + 5, time.time() + 5))       # created after Stop was pressed
+    killed = []
+    monkeypatch.setattr(c.os, "kill", lambda pid, sig: killed.append(pid))
+    c.stop_run(p)
+    assert os.getpid() not in killed and f.exists()

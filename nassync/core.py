@@ -1493,8 +1493,10 @@ def stop_run(pair: Pair) -> None:
     """Stop the running sync, and every requested one still waiting for it or still starting. Each step is
     best effort, so no file problem keeps a sync going."""
     signalled = set()
+    pressed = time.time()
     with _requests_guard:       # the requests made before Stop was pressed are the ones it stops
         mine = [r for r, v in _requests.items() if v[0].id == pair.id]
+        newer = {v[1].pid for r, v in _requests.items() if v[0].id == pair.id and r not in mine}
     try:
         # Then the note: a run waiting for the folder checks it when it gets the lock, which can be as soon
         # as the running sync below is signalled and lets go. A request made after the list above but
@@ -1529,6 +1531,8 @@ def stop_run(pair: Pair) -> None:
     for f in waiting:
         try:
             pid = int(f.name)
+            if pid in newer or f.stat().st_mtime > pressed:
+                continue        # asked for after Stop was pressed: not this stop's business
             cmd = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
             if pid not in signalled and b"run" in cmd and pair.id.encode() in cmd:  # ours, not a reused pid
                 os.kill(pid, signal.SIGTERM)
@@ -1633,6 +1637,16 @@ def list_dir(pair: Pair, rel: str) -> list[dict]:
     return sorted(out, key=lambda x: (not x["dir"], x["name"].lower()))
 
 
+def _gone(path: Path) -> bool:
+    """True only if path doesn't exist. Any other error (a dropped mount, no permission) is raised: an item
+    that can't be checked is not one that is gone."""
+    try:
+        os.lstat(path)
+        return False
+    except FileNotFoundError:
+        return True
+
+
 @locked
 def delete_everywhere(pair: Pair, rels: list[str], moved=None) -> int:
     """Move items to the NAS trash. The next sync removes them from every machine."""
@@ -1640,7 +1654,7 @@ def delete_everywhere(pair: Pair, rels: list[str], moved=None) -> int:
     host = re.sub(r"[^A-Za-z0-9-]", "", socket.gethostname()) or "machine"
     when = f"{datetime.now():%Y-%m-%d_%H%M%S}"
     srcs = [(rel, _safe(pair.remote, rel)) for rel in rels]
-    if not any(os.path.lexists(x) for _, x in srcs):
+    if all(_gone(x) for _, x in srcs):
         for rel in rels:        # already gone: nothing left to do for them
             if moved:
                 moved(rel)
@@ -1658,7 +1672,7 @@ def delete_everywhere(pair: Pair, rels: list[str], moved=None) -> int:
         raise SyncError("The NAS trash has too many batches from this second. Try again.")
     n = 0
     for rel, src in srcs:
-        if not os.path.lexists(src):     # already gone (or inside a folder moved just before): handled
+        if _gone(src):          # already gone (or inside a folder moved just before): handled
             if moved:
                 moved(rel)
             continue
