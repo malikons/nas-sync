@@ -1433,7 +1433,7 @@ def delete_everywhere(pair: Pair, rels: list[str]) -> int:
     srcs = [(rel, _safe(pair.remote, rel)) for rel in rels]
     if not any(os.path.lexists(x) for _, x in srcs):
         return 0
-    trash = Path(pair.remote, TRASH)
+    trash = trash_root(pair)
     trash.mkdir(exist_ok=True)
     for k in range(1, 1000):        # a batch of its own, even for two deletes in the same second
         batch = trash / (f"{when}_{host}" if k == 1 else f"{when}-{k}_{host}")
@@ -1586,13 +1586,21 @@ def _trash_items(batch: Path) -> list[tuple[str, int, bool]]:
     return sorted(out)
 
 
+def trash_root(pair: Pair) -> Path:
+    """The NAS trash folder. Refuses one that is a link: it could lead outside the synced folder."""
+    root = Path(pair.remote, TRASH)
+    if root.is_symlink():
+        raise SyncError("The NAS trash is a link, which could lead outside the synced folder. Nothing was changed.")
+    return root
+
+
 def list_trash(pair: Pair) -> list[dict]:
     need_nas(pair)
-    root = Path(pair.remote, TRASH)
+    root = trash_root(pair)
     out = []
     if root.is_dir():
         for batch in sorted(root.iterdir(), reverse=True):
-            if not batch.is_dir():
+            if batch.is_symlink() or not batch.is_dir():      # a link isn't one of our batches
                 continue
             when, _, host = batch.name.rpartition("_")
             when = re.sub(r"-\d+$", "", when).replace("_", " ")
@@ -1613,9 +1621,9 @@ def _prune(path: Path, stop: Path) -> None:
 @locked
 def restore_trash(pair: Pair, batch: str, rel: str) -> None:
     need_both(pair)
-    root = Path(pair.remote, TRASH)
-    if root.is_symlink():
-        raise SyncError("The NAS trash is a link, which could lead outside the synced folder. Nothing was changed.")
+    root = trash_root(pair)
+    if _safe(str(root), batch).is_symlink():
+        raise SyncError("That trash batch is a link, which could lead outside the synced folder. Nothing was changed.")
     src = _safe(str(_safe(str(root), batch)), rel)
     dst = _safe(pair.remote, rel)
     if os.path.lexists(dst):

@@ -943,3 +943,24 @@ def test_a_new_pairing_forgets_the_old_counts(w):
 
 def test_a_count_without_its_list_means_nothing():
     assert c.count_of({"kept": [], "kept_count": 800}, "kept") == 0
+
+
+def test_a_linked_trash_folder_is_never_used(w):
+    a, *_ = three(w); w.use("a"); p = w.pairs["a"]
+    out = w.tmp / "other-share"; put(out / "private.txt", "private")
+    os.symlink(out, w.nas / c.TRASH)
+    before = snapshot(out)
+    for op in (lambda: c.delete_everywhere(p, ["one.txt"]), lambda: c.list_trash(p)):
+        with pytest.raises(c.SyncError, match="link"):
+            op()
+    assert snapshot(out) == before and (w.nas / "one.txt").exists()
+
+
+def test_a_linked_trash_batch_is_never_used(w):
+    a, *_ = three(w); w.use("a"); p = w.pairs["a"]
+    out = w.tmp / "private"; put(out / "secret.txt", "s")
+    (w.nas / c.TRASH).mkdir(); os.symlink(out, w.nas / c.TRASH / "2026-01-01_000000_host")
+    assert c.list_trash(p) == []
+    with pytest.raises(c.SyncError, match="link"):
+        c.restore_trash(p, "2026-01-01_000000_host", "secret.txt")
+    assert (out / "secret.txt").exists() and not (w.nas / "secret.txt").exists()
