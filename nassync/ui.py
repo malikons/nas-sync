@@ -519,21 +519,30 @@ class Wizard(Screen):
         self.go(self.at + 1)
 
     @work(thread=True, exclusive=True, group="finish")
-    def _finish(self, d: Pair) -> None:
+    def _finish(self, draft: Pair) -> None:
+        d = Pair(**{**draft.__dict__, "ignore": list(draft.ignore)})     # never change the form's own copy
         try:
             core.connect(d)
             core.install_self()
             if core.old_script_present():
                 core.retire_old_script()
-            core.update_pairs(lambda pairs: pairs.append(d))
-            warn = core.apply_schedule(d)
-            core.start_run(d)
+            d = core.add_pair(d)        # safe to press again after a failure: it resumes, never duplicates
         except (SyncError, OSError) as e:
             def bad() -> None:
                 self.query_one("#review-err", Static).update(Text(str(e)))
                 self.query_one("#next", Button).disabled = False
             self.app.call_from_thread(bad)
             return
+        # From here the folder is saved: problems are warnings with a way to fix them, not a failed setup
+        warn = None
+        try:
+            warn = core.apply_schedule(d)
+        except (SyncError, OSError) as e:
+            warn = f"The automatic sync couldn't be set up ({e}). Open Settings and save to try again."
+        try:
+            core.start_run(d)
+        except (SyncError, OSError) as e:
+            warn = (warn + " " if warn else "") + f"The first sync didn't start ({e}). Press s to start it."
 
         def done() -> None:
             self.app.switch_screen(Dashboard(select=d.id))

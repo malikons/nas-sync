@@ -282,6 +282,26 @@ def change_pair(pair_id: str, change) -> Pair:
     return out[0]
 
 
+def add_pair(new: Pair) -> Pair:
+    """Save a newly set-up folder. Safe to repeat: an entry with the same id and the same two folders is
+    the same setup being retried and is replaced. If another folder took the id meanwhile, this one gets a
+    new id. Overlap with folders added meanwhile is refused. Returns the folder as saved."""
+    def add(pairs: list[Pair]) -> None:
+        same = lambda o: (os.path.realpath(o.local), os.path.realpath(o.remote)) == \
+            (os.path.realpath(new.local), os.path.realpath(new.remote))
+        resumed = next((o for o in pairs if o.id == new.id and same(o)), None)
+        others = [o for o in pairs if o is not resumed]
+        check_folders(new.local, new.remote, others)
+        if resumed:
+            pairs[pairs.index(resumed)] = new
+            return
+        if any(o.id == new.id for o in pairs):
+            new.id = new_id(new.name, {o.id for o in pairs})
+        pairs.append(new)
+    update_pairs(add)
+    return new
+
+
 def find_pair(key: str) -> Pair:
     for p in load_pairs():
         if key in (p.id, p.name):

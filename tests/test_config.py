@@ -89,3 +89,24 @@ def test_settings_lock_gives_up_with_a_clear_message(monkeypatch):
         fcntl.flock(f, fcntl.LOCK_EX)
         with pytest.raises(c.SyncError, match="settings"):
             c.update_pairs(lambda ps: None)
+
+
+def test_adding_the_same_folder_again_resumes_it():
+    d = pair(1); assert c.add_pair(d).id == "f1"
+    d.share_id = "new"; assert c.add_pair(d).id == "f1"            # a retried setup
+    assert [(p.id, p.share_id) for p in c.load_pairs()] == [("f1", "new")]
+
+
+def test_id_taken_meanwhile_by_another_folder_gets_a_new_id():
+    c.add_pair(pair(1))
+    other = c.Pair(id="f1", name="F1", local="/home/u/Other", remote="/mnt/nas/Other")   # same name, other folders
+    assert c.add_pair(other).id == "f1-2"
+    assert sorted(p.id for p in c.load_pairs()) == ["f1", "f1-2"]
+
+
+def test_overlap_added_meanwhile_is_refused():
+    c.add_pair(pair(1))
+    inside = c.Pair(id="x", name="X", local="/home/u/F1/sub", remote="/mnt/nas/X")
+    with pytest.raises(c.SyncError, match="overlaps"):
+        c.add_pair(inside)
+    assert [p.id for p in c.load_pairs()] == ["f1"]

@@ -124,3 +124,29 @@ async def test_approve_covers_only_what_was_shown(home):
         await click(pilot, "#approve"); await click(pilot, "#yes")
         await until(pilot, lambda: c.read_state(p)["status"] == "ok" and not c.is_running(p), "approved run")
         assert not list((h / "Docs").rglob("*.txt"))
+
+
+async def run_wizard(pilot, app, nas, name="Workshop"):
+    s = lambda: app.screen
+    await until(pilot, lambda: not s().query_one("#next").disabled, "checks"); await click(pilot, "#next")
+    await until(pilot, lambda: s().mount_root == str(nas), "mounts"); await click(pilot, "#next")
+    s().query_one("#name", Input).value = name; await pilot.pause(); await click(pilot, "#next")
+    await click(pilot, "#next")
+    await until(pilot, lambda: "Nothing is deleted" in str(s().query_one("#compare", Static).render()), "compare")
+    await click(pilot, "#next")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("what", ["start_run", "apply_schedule"])
+async def test_setup_failing_after_save_is_partly_done(home, monkeypatch, what):
+    h, nas = home; (h / "Sync").mkdir()
+    def boom(*a, **k): raise OSError(f"{what} broke")
+    monkeypatch.setattr(c, what, boom)
+    seen = []
+    app = ui.NasSync()
+    async with app.run_test(size=(110, 36)) as pilot:
+        monkeypatch.setattr(app, "notify", lambda text, **k: seen.append(text))
+        await run_wizard(pilot, app, nas)
+        await until(pilot, lambda: isinstance(app.screen, ui.Dashboard), "dashboard despite the failure")
+        assert [p.name for p in c.load_pairs()] == ["Workshop"]
+        assert any(f"{what} broke" in t for t in seen), seen
