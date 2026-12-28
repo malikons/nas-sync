@@ -1065,7 +1065,7 @@ def test_stop_notes_the_stop_before_signalling(w, monkeypatch):
     c.write_state(p, pid=424242)
     seen = []
     monkeypatch.setattr(c, "is_running", lambda pair: True)
-    monkeypatch.setattr(c.os, "kill", lambda pid, sig: seen.append(c.stopped_since(p, time.time() - 5)))
+    monkeypatch.setattr(c.os, "kill", lambda pid, sig: seen.append(c.stop_count(p) == 1))
     c.stop_run(p)
     assert seen == [True]               # a waiting run that gets the lock next already sees the stop
 
@@ -1129,9 +1129,34 @@ def test_an_item_that_cant_be_checked_is_not_counted_as_trashed(w, monkeypatch):
 def test_stop_spares_a_request_waiting_since_after_it(w, monkeypatch):
     a, *_ = three(w); w.use("a"); p = w.pairs["a"]
     (p.dir / "waiting").mkdir()
-    f = p.dir / "waiting" / str(os.getpid()); f.touch()
-    os.utime(f, (time.time() + 5, time.time() + 5))       # created after Stop was pressed
-    killed = []
+    f = p.dir / "waiting" / str(os.getpid())
+    real = c.write_stop
+
+    def a_request_starts_waiting_right_after(pair):
+        n = real(pair)
+        f.write_text(f"{c.stop_count(pair)}\n")         # asked under the new count: after this Stop
+        return n
+    monkeypatch.setattr(c, "write_stop", a_request_starts_waiting_right_after)
+    killed, real_kill = [], os.kill
     monkeypatch.setattr(c.os, "kill", lambda pid, sig: killed.append(pid))
     c.stop_run(p)
     assert os.getpid() not in killed and f.exists()
+    f.write_text("0\n")                                  # one asked before the next Stop is cancelled
+    monkeypatch.setattr(c, "write_stop", real)
+    import subprocess as sp
+    proc = sp.Popen([sys.executable, "-c", "import time; time.sleep(30)", "run", "docs"])
+    try:
+        g = p.dir / "waiting" / str(proc.pid); g.write_text("0\n")
+        c.stop_run(p)
+        assert proc.pid in killed and not g.exists()
+    finally:
+        monkeypatch.setattr(c.os, "kill", real_kill)     # os.kill is global: put it back before cleaning up
+        proc.kill(); proc.wait()
+
+
+def test_an_item_under_a_folder_that_became_a_file_counts_as_gone(w):
+    a, *_ = three(w); w.use("a"); p = w.pairs["a"]
+    put(w.nas / "a", "now a file"); put(w.nas / "c.txt", "c")
+    moved = []
+    assert c.delete_everywhere(p, ["a/b", "c.txt"], moved=moved.append) == 1
+    assert sorted(moved) == ["a/b", "c.txt"]
