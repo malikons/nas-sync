@@ -492,7 +492,7 @@ def test_ratio_counts_only_synced_files(w):
 
 def test_deleted_folder_counts_everything_it_removes(w):
     """Unison removes a folder deleted on the NAS together with the ignored files inside it here,
-    which were never on the NAS and have no backup. They count as deletions."""
+    which were never on the NAS. They count as deletions."""
     a, b = w.add("a"), w.add("b")
     for i in range(30): put(a / f"keep/{i}.txt", "x", -50)
     for i in range(3): put(a / f"m/{i}.txt", "x", -50)
@@ -742,3 +742,30 @@ def test_restore_from_nas_trash_keeps_permissions(w):
     a, *_ = three(w); w.use("a"); p = w.pairs["a"]
     os.chmod(w.nas / "one.txt", 0o600); c.delete_everywhere(p, ["one.txt"])
     t = c.list_trash(p)[0]; c.restore_trash(p, t["batch"], t["path"]); assert mode(w.nas / "one.txt") == 0o600
+
+
+def test_removing_unsynced_files_always_needs_approval(w):
+    a, b = w.add("a"), w.add("b")
+    for i in range(30): put(a / f"keep/{i}.txt", "x", -50)
+    put(a / "m/1.txt", "x", -50); w.sync("a", "b")
+    put(b / "m/#recycle/only-here", "precious")               # ignored: never synced, only on b
+    shutil.rmtree(w.nas / "m")                                  # 1 synced file: far below every threshold
+    st = w.sync("b", expect="approval")
+    assert "never synced" in st["message"] and (b / "m/#recycle/only-here").exists()
+    w.sync("b", approve=st["pending_id"]); assert not (b / "m").exists()
+
+
+def test_removing_unsynced_files_from_the_nas_needs_approval(w):
+    a = w.add("a", protect=False); w.add("b", protect=False)
+    for i in range(30): put(a / f"keep/{i}.txt", "x", -50)
+    put(a / "m/1.txt", "x", -50); w.sync("a")
+    put(w.nas / "m/@eaDir/thumb", "nas only")                   # made by the NAS, ignored by sync
+    shutil.rmtree(a / "m")
+    st = w.sync("a", expect="approval"); assert (w.nas / "m/@eaDir/thumb").exists()
+
+
+def test_small_delete_without_unsynced_files_needs_no_approval(w):
+    a, b = w.add("a"), w.add("b")
+    for i in range(30): put(a / f"keep/{i}.txt", "x", -50)
+    put(a / "m/1.txt", "x", -50); w.sync("a", "b")
+    shutil.rmtree(w.nas / "m"); w.sync("b"); assert not (b / "m").exists()

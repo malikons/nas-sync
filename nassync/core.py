@@ -977,6 +977,11 @@ def _run(pair: Pair, approve: str | None, preview: bool, full: bool, manual: boo
             per_side = {side: sum(len(files_under(_side_root(pair, side), x)) for x in sets[key])
                         for side, key in (("local", "del_local"), ("nas", "del_remote"))}
             n_del = sum(per_side.values())
+            # Files that Unison ignores but would remove with a deleted folder: they were never synced, so
+            # the other side never had them. Removing even one of them always needs approval.
+            unsynced = sum(len(set(files_under(_side_root(pair, side), x)) -
+                               set(synced_files(_side_root(pair, side), ign, x)))
+                           for side, key in (("local", "del_local"), ("nas", "del_remote")) for x in sets[key])
             if preview:
                 say("q\n")
                 proc.wait(30)
@@ -985,7 +990,7 @@ def _run(pair: Pair, approve: str | None, preview: bool, full: bool, manual: boo
                               **stats)
             share = any(n >= 5 and n * 2 >= len(synced_files(_side_root(pair, side), ign))
                         for side, n in per_side.items() if n)
-            risky = n_del > pair.max_delete or share or (emptied and n_del > 0)
+            risky = n_del > pair.max_delete or share or (emptied and n_del > 0) or unsynced > 0
             if risky and not (approved and deletions_covered(pair, sets, approved)):
                 manifest = deletion_manifest(pair, sets)
                 say("q\n")
@@ -996,7 +1001,9 @@ def _run(pair: Pair, approve: str | None, preview: bool, full: bool, manual: boo
                 where = ("deleted on the NAS and would be removed from this machine too" if not sets["del_remote"]
                          else "deleted on one side and would be removed from the other too")
                 again = " Some of them weren't in what you approved." if approved else ""
-                return finish("approval", f"{n_del} files were {where}. Nothing was changed.{again} "
+                never = (f" {unsynced} of them were never synced because they match the ignore list, so the other "
+                         "side has no copy of them." if unsynced else "")
+                return finish("approval", f"{n_del} files were {where}.{never} Nothing was changed.{again} "
                                           "Review and approve first.",
                               pending=[x["path"] for x in manifest][:500],
                               pending_sides=[x["side"] for x in manifest][:500],
