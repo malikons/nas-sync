@@ -10,6 +10,7 @@ from pathlib import Path
 
 from rich.text import Text
 from textual import on, work
+from textual.css.query import NoMatches
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
@@ -78,7 +79,10 @@ class Fresh:
         """From a worker thread: run fn(*args) on the UI thread, unless something newer was asked for."""
         def run() -> None:
             if self.is_mounted and getattr(self, "_tickets", {}).get(group) == n:
-                fn(*args)
+                try:
+                    fn(*args)
+                except NoMatches:       # the screen is closing and its widgets are already gone
+                    pass
         self.app.call_from_thread(run)
 
 
@@ -1142,7 +1146,11 @@ class Review(Sub):
     def load(self, first: bool = False) -> None:
         st = core.read_state(self.pair)
         self.n_delete = st.get("pending_count", 0) if st.get("status") == "approval" else 0
+        was = getattr(self, "pending_id", None)
         self.pending_id = st.get("pending_id") if self.n_delete else None     # exactly the list shown here
+        if was and self.pending_id and self.pending_id != was:
+            self.notify("A newer sync changed the list of files waiting for approval. Check it again before approving.",
+                        severity="warning", timeout=12, markup=False)
         pend = st.get("pending", []) if self.n_delete else []
         sides = st.get("pending_sides") or ["local"] * len(pend)
         self.sides = set(sides[:len(pend)])

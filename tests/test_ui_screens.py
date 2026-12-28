@@ -22,16 +22,13 @@ async def test_approve_covers_only_what_was_shown(home):
         await until(pilot, lambda: isinstance(s(), ui.Dashboard), "dashboard")
         await pilot.press("r"); await until(pilot, lambda: s().query_one("#pending").items, "pending")
         assert s().pending_id == shown["pending_id"]
-        # meanwhile the timer finds more deletions and stores a larger list
+        # meanwhile the timer finds more deletions and stores a larger list: the screen follows and says so
+        seen = []; s().notify = lambda text, **k: seen.append(text)
         shutil.rmtree(nas / "Docs" / "n"); later = c.run(p); assert later["pending_id"] != shown["pending_id"]
-        await click(pilot, "#approve"); await click(pilot, "#yes")
-        await until(pilot, lambda: c.read_state(p).get("finished", 0) > later["finished"] and not c.is_running(p), "run")
-        assert c.read_state(p)["status"] == "approval"
-        assert len(list((h / "Docs").rglob("*.txt"))) == 60       # nothing that wasn't shown was removed
-        await pilot.press("escape"); await pilot.pause(0.3)
-        await pilot.press("r"); await until(pilot, lambda: s().query_one("#pending").items, "pending again")
-        assert s().pending_id == c.read_state(p)["pending_id"]
-        await click(pilot, "#approve"); await click(pilot, "#yes")
+        await until(pilot, lambda: s().pending_id == later["pending_id"], "list followed")
+        assert any("changed" in t for t in seen), seen
+        assert [i["path"] for i in s().query_one("#pending").items] == ["m", "n"] and later["pending_count"] == 60
+        await click(pilot, "#approve"); await click(pilot, "#yes")   # approves exactly the list now shown
         await until(pilot, lambda: c.read_state(p)["status"] == "ok" and not c.is_running(p), "approved run")
         assert not list((h / "Docs").rglob("*.txt"))
 
