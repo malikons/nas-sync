@@ -1169,21 +1169,48 @@ def rename_everywhere(pair: Pair, rel: str, new_name: str) -> str:
     return os.path.relpath(dst, pair.remote)
 
 
+def _mode(p: Path) -> int:
+    """Permission bits to give a copy of p: exactly its own, never more (set-id bits are dropped)."""
+    return os.stat(p, follow_symlinks=False).st_mode & 0o777
+
+
+def _private_tmp(near: Path) -> Path:
+    """A new empty file beside `near` that only the owner can read while it is being filled."""
+    tmp = near.with_name(f".{APP}-part-{uuid.uuid4().hex[:8]}")
+    os.close(os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+    return tmp
+
+
 def _copy(src: Path, dst: Path) -> None:
+    """Copy a file, link or folder, keeping permissions and times. Never overwrites anything already there.
+    A folder is created private and gets its own permissions only once its contents are in."""
     dst.parent.mkdir(parents=True, exist_ok=True)
     if src.is_dir() and not src.is_symlink():
+        made = not os.path.lexists(dst)
+        if made:
+            os.mkdir(dst, 0o700)
         for item in src.iterdir():
             _copy(item, dst / item.name)
-        dst.mkdir(exist_ok=True)
+        if made:
+            shutil.copystat(src, dst)
+            os.chmod(dst, _mode(src))
         return
     if os.path.lexists(dst):
         return
-    tmp = dst.with_name(f".{APP}-part-{uuid.uuid4().hex[:8]}")
+    if src.is_symlink():
+        tmp = dst.with_name(f".{APP}-part-{uuid.uuid4().hex[:8]}")
+        try:
+            os.symlink(os.readlink(src), tmp)
+            os.replace(tmp, dst)
+        finally:
+            if os.path.lexists(tmp):
+                os.unlink(tmp)
+        return
+    tmp = _private_tmp(dst)
     try:
-        shutil.copyfile(src, tmp, follow_symlinks=False)
-        if not src.is_symlink():
-            shutil.copystat(src, tmp)
-            os.chmod(tmp, 0o644 | (os.stat(src).st_mode & 0o111))
+        shutil.copyfile(src, tmp)
+        shutil.copystat(src, tmp)
+        os.chmod(tmp, _mode(src))
         os.replace(tmp, dst)
     finally:
         if os.path.lexists(tmp):
@@ -1312,9 +1339,15 @@ def settle_conflict(pair: Pair, item: dict, use_copy: bool) -> None:
             kept = pair.backups / f"{item['orig']}"
             kept = kept.with_name(f".bak.{int(time.time())}.{kept.name}")
             _copy(orig, kept)
-        tmp = orig.with_name(f".{APP}-part-{uuid.uuid4().hex[:8]}")
-        shutil.copyfile(copy, tmp)
-        os.replace(tmp, orig)
+        keep_mode = _mode(orig if orig.exists() else copy)      # the file keeps its own permissions
+        tmp = _private_tmp(orig)
+        try:
+            shutil.copyfile(copy, tmp)
+            os.chmod(tmp, keep_mode)
+            os.replace(tmp, orig)
+        finally:
+            if os.path.lexists(tmp):
+                os.unlink(tmp)
     if not os.path.lexists(_safe(pair.remote, item["path"])):
         raise SyncError("This copy hasn't reached the NAS yet. Sync first, then try again.")
     delete_everywhere(pair, [item["path"]])

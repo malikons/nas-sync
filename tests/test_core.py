@@ -675,3 +675,68 @@ def test_folders_saved_before_generations_keep_their_history(w):
     put(a / "x.txt", "x", -50); w.sync("a")
     assert (p.dir / "unison").is_dir()                          # the history it always used
     (a / "x.txt").unlink(); assert w.sync("a")["kept"] == ["x.txt"]
+
+
+def mode(p):
+    return os.stat(p, follow_symlinks=False).st_mode & 0o7777
+
+
+MODES = [0o600, 0o640, 0o700, 0o755, 0o444]
+
+
+@pytest.mark.parametrize("m", MODES)
+def test_bring_back_keeps_file_permissions(w, m):
+    a, *_ = three(w); w.use("a"); p = w.pairs["a"]
+    os.chmod(w.nas / "one.txt", m); (a / "one.txt").unlink()
+    c.bring_back(p, "one.txt"); assert mode(a / "one.txt") == m
+
+
+def test_copies_keep_folder_permissions(w):
+    a, *_ = three(w); w.use("a"); p = w.pairs["a"]
+    d = w.nas / "private"; (d / "inner").mkdir(parents=True)
+    put(d / "inner" / "s.txt", "s"); os.chmod(d / "inner" / "s.txt", 0o600)
+    os.chmod(d / "inner", 0o500); os.chmod(d, 0o700)          # a read-only folder inside a private one
+    try:
+        c.bring_back(p, "private")
+        assert (mode(a / "private"), mode(a / "private/inner"), mode(a / "private/inner/s.txt")) == (0o700, 0o500, 0o600)
+    finally:
+        for r in (w.nas / "private", a / "private"):
+            for base, dirs, _ in os.walk(r):
+                os.chmod(base, 0o755)
+                for x in dirs: os.chmod(os.path.join(base, x), 0o755)
+
+
+def test_put_back_on_nas_keeps_permissions(w):
+    a, b, _ = three(w)
+    for i in range(30): put(a / f"m/{i}.txt", str(i), -50)
+    w.sync("a", "b"); os.chmod(b / "m/0.txt", 0o600); os.chmod(b / "m", 0o750)
+    shutil.rmtree(w.nas / "m"); st = w.sync("b", expect="approval")
+    w.use("b"); c.recover_pending(w.pairs["b"], st["pending_id"])
+    assert mode(w.nas / "m/0.txt") == 0o600 and mode(w.nas / "m") == 0o750
+
+
+def test_restore_backup_keeps_permissions(w):
+    w.add("a"); w.use("a"); p = w.pairs["a"]
+    put(Path(p.backups) / ".bak.1.s.txt", "old"); os.chmod(Path(p.backups) / ".bak.1.s.txt", 0o600)
+    rel = c.restore_backup(p, ".bak.1.s.txt", "s.txt"); assert mode(Path(p.local) / rel) == 0o600
+
+
+@pytest.mark.parametrize("use_copy", [True, False])
+def test_settling_a_conflict_keeps_permissions(w, use_copy):
+    a, b, d = three(w)
+    put(a / "one.txt", "from a", -20); put(b / "one.txt", "from bb", -5)
+    w.sync("a", "b", "a", "b")
+    con = c.list_conflicts(w.pairs["a"])[0]
+    os.chmod(a / "one.txt", 0o600); os.chmod(a / con["path"], 0o640)
+    w.use("a"); c.settle_conflict(w.pairs["a"], con, use_copy)
+    assert mode(a / "one.txt") == 0o600                          # the file keeps its own permissions
+    if use_copy:
+        import re as _re      # the version set aside by settling (Unison's own older backups are named .bak.1. etc.)
+        kept = [x for x in c.list_backups(w.pairs["a"]) if _re.search(r"\.bak\.\d{10}\.one\.txt$", x["file"])]
+        assert len(kept) == 1 and mode(Path(w.pairs["a"].backups) / kept[0]["file"]) == 0o600
+
+
+def test_restore_from_nas_trash_keeps_permissions(w):
+    a, *_ = three(w); w.use("a"); p = w.pairs["a"]
+    os.chmod(w.nas / "one.txt", 0o600); c.delete_everywhere(p, ["one.txt"])
+    t = c.list_trash(p)[0]; c.restore_trash(p, t["batch"], t["path"]); assert mode(w.nas / "one.txt") == 0o600
