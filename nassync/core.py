@@ -486,12 +486,29 @@ def lingering() -> bool:
     return Path("/var/lib/systemd/linger", os.environ.get("USER") or Path.home().name).exists()
 
 
+def source_dir() -> Path | None:
+    """The source tree this app runs from, or None when it runs as the single-file app."""
+    return None if running_archive() else Path(__file__).resolve().parents[1]
+
+
 def self_command() -> list[str]:
-    """How a timer or a background run starts this app."""
+    """How a timer or a background run starts this app: always the same code that is running now.
+    From a source tree that is this tree (an installed copy may be older); as the single-file app it is
+    the installed copy, which install_self() keeps equal to the newest one run."""
+    if source_dir():
+        return [sys.executable, "-m", "nassync"]
     if install_path().exists():
         return [str(install_path())]
-    arch = running_archive()
-    return [sys.executable, str(arch)] if arch else [sys.executable, "-m", "nassync"]
+    return [sys.executable, str(running_archive())]
+
+
+def run_env() -> dict[str, str]:
+    """Environment that self_command() needs: the import path of a source tree."""
+    src = source_dir()
+    if not src:
+        return {}
+    rest = os.environ.get("PYTHONPATH")
+    return {"PYTHONPATH": os.pathsep.join([str(src), rest]) if rest else str(src)}
 
 
 def running_archive() -> Path | None:
@@ -536,8 +553,10 @@ def apply_schedule(pair: Pair) -> str | None:
     # --timer: a run started by the timer does nothing while the folder is paused, even if pausing failed
     cmd = " ".join(_sd_quote(c) for c in [*self_command(), "run", pair.id, "--timer"])
     name = pair.name.replace("%", "%%").replace("\n", " ")
+    envs = "".join('Environment="' + f"{k}={v}".replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%") + '"\n'
+                   for k, v in run_env().items())
     write_atomic(d / f"{unit(pair)}.service",
-                 f"[Unit]\nDescription=NAS sync: {name}\n\n[Service]\nType=oneshot\nExecStart={cmd}\n"
+                 f"[Unit]\nDescription=NAS sync: {name}\n\n[Service]\nType=oneshot\n{envs}ExecStart={cmd}\n"
                  f"TimeoutStartSec=12h\nNice=10\n# 1 = needs attention; the app shows why\nSuccessExitStatus=1\n")
     write_atomic(d / f"{unit(pair)}.timer",
                  f"[Unit]\nDescription=NAS sync timer: {name}\n\n[Timer]\nOnActiveSec=1min\nOnStartupSec=2min\n"
@@ -1249,9 +1268,7 @@ def _run(pair: Pair, approve: str | None, preview: bool, full: bool, manual: boo
 
 def start_run(pair: Pair, *flags: str) -> None:
     """Start a sync that carries on if the window is closed."""
-    env = {**os.environ}
-    if not install_path().exists() and not running_archive():
-        env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
+    env = {**os.environ, **run_env()}
     subprocess.Popen([*self_command(), "run", pair.id, "--manual", *flags], stdin=subprocess.DEVNULL,
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True, env=env)
 

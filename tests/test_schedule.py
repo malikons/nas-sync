@@ -1,5 +1,5 @@
 """Timers: every systemctl step is checked, and a paused folder never syncs from its timer."""
-import os, sys
+import os, subprocess, sys
 from pathlib import Path
 import pytest
 sys.path.insert(0, str(Path(__file__).parents[1]))
@@ -54,3 +54,61 @@ def test_uninstall_reports_problems(p, monkeypatch, capsys):
     from nassync import __main__ as cli
     monkeypatch.setattr(sys, "argv", ["nas-sync", "uninstall"])
     assert cli.main() == 1 and "fake failure" in capsys.readouterr().out
+
+
+SRC = str(Path(__file__).resolve().parents[1])
+
+
+def fake_installed():
+    f = c.install_path(); f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text("#!/bin/sh\necho OLD INSTALLED COPY\n"); f.chmod(0o755)
+
+
+def test_source_tree_runs_its_own_code_even_when_installed():
+    fake_installed()
+    assert c.self_command() == [sys.executable, "-m", "nassync"]
+
+
+def test_background_run_from_source_imports_this_tree(p, monkeypatch):
+    fake_installed(); got = {}
+    monkeypatch.setattr(c.subprocess, "Popen", lambda cmd, **kw: got.update(cmd=cmd, env=kw["env"]))
+    c.start_run(p)
+    assert got["cmd"][:3] == [sys.executable, "-m", "nassync"] and got["env"]["PYTHONPATH"].split(os.pathsep)[0] == SRC
+
+
+def unit_command(p):
+    """ExecStart and Environment of the service, read the way systemd reads them."""
+    import shlex
+    text = (c.units_dir() / f"nas-sync-{p.id}.service").read_text()
+    env = {}
+    for line in text.splitlines():
+        if line.startswith("Environment="):
+            k, _, v = shlex.split(line[len("Environment="):].replace("%%", "%"))[0].partition("=")
+            env[k] = v
+    cmd = next(shlex.split(l[len("ExecStart="):].replace("%%", "%").replace("$$", "$"))
+               for l in text.splitlines() if l.startswith("ExecStart="))
+    return cmd, env
+
+
+def test_timer_from_source_starts_this_tree(p, tmp_path):
+    fake_installed(); c.apply_schedule(p)
+    cmd, env = unit_command(p)
+    assert cmd[-3:] == ["run", "docs", "--timer"]
+    r = subprocess.run([*cmd[:-3], "--version"], cwd="/", capture_output=True, text=True,
+                       env={"PATH": os.environ["PATH"], "HOME": str(tmp_path), **env})
+    assert r.returncode == 0 and r.stdout.startswith("nas-sync "), r.stdout + r.stderr
+
+
+def test_installed_app_runs_the_installed_copy(monkeypatch, tmp_path):
+    arch = tmp_path / "nas-sync"; arch.write_text("x")
+    monkeypatch.setattr(c, "running_archive", lambda: arch)
+    fake_installed(); assert c.self_command() == [str(c.install_path())]
+    c.install_path().unlink(); assert c.self_command() == [sys.executable, str(arch)]
+    assert c.run_env() == {}
+
+
+def test_awkward_source_path_survives_the_unit_file(p, monkeypatch):
+    odd = Path('/tmp/my "src" 100% $HOME\\x')
+    monkeypatch.setattr(c, "source_dir", lambda: odd); monkeypatch.delenv("PYTHONPATH", raising=False)
+    c.apply_schedule(p)
+    assert unit_command(p)[1] == {"PYTHONPATH": str(odd)}
