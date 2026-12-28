@@ -19,7 +19,7 @@ async def test_approve_covers_only_what_was_shown(home):
     app = ui.NasSync()
     async with app.run_test(size=(110, 36)) as pilot:
         s = lambda: app.screen
-        await until(pilot, lambda: isinstance(s(), ui.Dashboard), "dashboard")
+        await until(pilot, lambda: mounted(s(), ui.Dashboard), "dashboard")
         await pilot.press("r"); await until(pilot, lambda: s().query_one("#pending").items, "pending")
         assert s().pending_id == shown["pending_id"]
         # meanwhile the timer finds more deletions and stores a larger list: the screen follows and says so
@@ -47,7 +47,7 @@ async def test_review_says_when_a_list_is_shortened(home):
                   failed=["f1"], failed_count=3, stuck=[], stuck_count=0)
     app = ui.NasSync()
     async with app.run_test(size=(110, 36)) as pilot:
-        await until(pilot, lambda: isinstance(app.screen, ui.Dashboard), "dashboard")
+        await until(pilot, lambda: mounted(app.screen, ui.Dashboard), "dashboard")
         await pilot.press("r"); await until(pilot, lambda: app.screen.query_one("#kept").items, "kept")
         assert "first 500 of 600" in str(app.screen.query_one("#kept-lead", Static).render())
         assert "first 1 of 3" in str(app.screen.query_one("#problems-lead", Static).render())
@@ -60,8 +60,8 @@ async def test_screens_follow_a_finished_sync_and_wait_for_a_running_one(home, m
     monkeypatch.setattr(c, "is_running", lambda pair: running["on"])
     app = ui.NasSync()
     async with app.run_test(size=(110, 36)) as pilot:
-        await until(pilot, lambda: isinstance(app.screen, ui.Dashboard), "dashboard")
-        await pilot.press("r"); await until(pilot, lambda: isinstance(app.screen, ui.Review), "review")
+        await until(pilot, lambda: mounted(app.screen, ui.Dashboard), "dashboard")
+        await pilot.press("r"); await until(pilot, lambda: mounted(app.screen, ui.Review), "review")
         assert not app.screen.query_one("#kept").items
         c.write_state(p, status="ok", kept=["gone.txt"], kept_count=1, finished=time.time() + 5)
         await until(pilot, lambda: app.screen.query_one("#kept").items, "refreshed after the sync")
@@ -72,7 +72,7 @@ async def test_screens_follow_a_finished_sync_and_wait_for_a_running_one(home, m
         running["on"] = False
         await until(pilot, lambda: not app.screen.query_one("#bring", Button).disabled, "free again")
         await pilot.press("escape"); await pilot.press("u")
-        await until(pilot, lambda: isinstance(app.screen, ui.Recover), "recover")
+        await until(pilot, lambda: mounted(app.screen, ui.Recover), "recover")
         put = nas / "Docs" / c.TRASH / "2026-12-28_201500_host" / "t.txt"; put.parent.mkdir(parents=True); put.write_text("t")
         c.write_state(p, status="ok", finished=time.time() + 10)
         await until(pilot, lambda: app.screen.query_one("#trash").items, "recover refreshed")
@@ -81,7 +81,7 @@ async def test_screens_follow_a_finished_sync_and_wait_for_a_running_one(home, m
         running["on"] = False
         (nas / "Docs" / "x.txt").write_text("x")
         await pilot.press("escape"); await pilot.press("b")
-        await until(pilot, lambda: isinstance(app.screen, ui.Browse) and app.screen.query_one("#files").items, "browse")
+        await until(pilot, lambda: mounted(app.screen, ui.Browse) and app.screen.query_one("#files").items, "browse")
         running["on"] = True; await pilot.pause(1.5)
         seen = []; monkeypatch.setattr(app.screen, "notify", lambda text, **k: seen.append(text))
         await pilot.press("n"); await pilot.pause(0.2)
@@ -95,8 +95,8 @@ async def test_browse_shows_the_folder_asked_for_last(home, monkeypatch):
     slow(monkeypatch, "list_dir", lambda pair, rel: rel == "slow")
     app = ui.NasSync()
     async with app.run_test(size=(110, 36)) as pilot:
-        await until(pilot, lambda: isinstance(app.screen, ui.Dashboard), "dashboard")
-        await pilot.press("b"); await until(pilot, lambda: isinstance(app.screen, ui.Browse) and app.screen.query_one("#files").items, "browse")
+        await until(pilot, lambda: mounted(app.screen, ui.Dashboard), "dashboard")
+        await pilot.press("b"); await until(pilot, lambda: mounted(app.screen, ui.Browse) and app.screen.query_one("#files").items, "browse")
         b = app.screen; b.rel = "slow"; b.load(); await pilot.pause(0.1); b.rel = "fast"; b.load()
         await pilot.pause(1.6)
         assert b.rel == "fast" and [i["name"] for i in b.query_one("#files").items] == ["in-fast.txt"]
@@ -109,10 +109,10 @@ async def test_leaving_a_screen_while_it_loads_is_fine(home, monkeypatch):
         slow(monkeypatch, name, lambda *a: True, 0.6)
     app = ui.NasSync()
     async with app.run_test(size=(110, 36)) as pilot:
-        await until(pilot, lambda: isinstance(app.screen, ui.Dashboard), "dashboard")
+        await until(pilot, lambda: mounted(app.screen, ui.Dashboard), "dashboard")
         for key in ("h", "u", "b"):
             await pilot.press(key); await pilot.pause(0.2); await pilot.press("escape")
-            await until(pilot, lambda: isinstance(app.screen, ui.Dashboard), "back")
+            await until(pilot, lambda: mounted(app.screen, ui.Dashboard), "back")
         await pilot.pause(1.0)
         assert app.is_running and isinstance(app.screen, ui.Dashboard)
 
@@ -124,8 +124,8 @@ async def test_browse_can_try_again_after_a_failure(home, monkeypatch):
     monkeypatch.setattr(c, "list_dir", lambda *a: (_ for _ in ()).throw(c.SyncError("The NAS isn't reachable.")) if broken["on"] else real(*a))
     app = ui.NasSync()
     async with app.run_test(size=(110, 36)) as pilot:
-        await until(pilot, lambda: isinstance(app.screen, ui.Dashboard), "dashboard")
-        await pilot.press("b"); await until(pilot, lambda: isinstance(app.screen, ui.Browse), "browse")
+        await until(pilot, lambda: mounted(app.screen, ui.Dashboard), "dashboard")
+        await pilot.press("b"); await until(pilot, lambda: mounted(app.screen, ui.Browse), "browse")
         crumb = lambda: str(app.screen.query_one("#crumb", Static).render())
         await until(pilot, lambda: "isn't reachable" in crumb() and "r to try again" in crumb(), "failure shown")
         broken["on"] = False; await pilot.press("r")
@@ -139,8 +139,8 @@ async def test_browse_shows_a_long_folder_in_pages(home, monkeypatch):
     monkeypatch.setattr(c, "list_dir", lambda *a: many)
     app = ui.NasSync()
     async with app.run_test(size=(110, 36)) as pilot:
-        await until(pilot, lambda: isinstance(app.screen, ui.Dashboard), "dashboard")
-        await pilot.press("b"); await until(pilot, lambda: isinstance(app.screen, ui.Browse) and app.screen.query_one("#files").items, "browse")
+        await until(pilot, lambda: mounted(app.screen, ui.Dashboard), "dashboard")
+        await pilot.press("b"); await until(pilot, lambda: mounted(app.screen, ui.Browse) and app.screen.query_one("#files").items, "browse")
         crumb = lambda: str(app.screen.query_one("#crumb", Static).render())
         assert len(app.screen.query_one("#files").items) == 2000 and "first 2000 of 4500" in crumb()
         await pilot.press("m"); await until(pilot, lambda: len(app.screen.query_one("#files").items) == 4000, "more")
@@ -157,8 +157,8 @@ async def test_restoring_many_shows_progress_and_x_stops_it(home, monkeypatch):
     seen = []
     app = ui.NasSync()
     async with app.run_test(size=(110, 36)) as pilot:
-        await until(pilot, lambda: isinstance(app.screen, ui.Dashboard), "dashboard")
-        await pilot.press("u"); await until(pilot, lambda: isinstance(app.screen, ui.Recover) and app.screen.query_one("#trash").items, "recover")
+        await until(pilot, lambda: mounted(app.screen, ui.Dashboard), "dashboard")
+        await pilot.press("u"); await until(pilot, lambda: mounted(app.screen, ui.Recover) and app.screen.query_one("#trash").items, "recover")
         monkeypatch.setattr(app.screen, "notify", lambda text, **k: seen.append(text))
         t = app.screen.query_one("#trash"); t.marked = set(range(30))
         await click(pilot, "#untrash")
@@ -176,8 +176,8 @@ async def test_browse_note_clears_when_the_sync_ends(home, monkeypatch):
     running = {"on": True}; monkeypatch.setattr(c, "is_running", lambda pair: running["on"])
     app = ui.NasSync()
     async with app.run_test(size=(110, 36)) as pilot:
-        await until(pilot, lambda: isinstance(app.screen, ui.Dashboard), "dashboard")
-        await pilot.press("b"); await until(pilot, lambda: isinstance(app.screen, ui.Browse) and app.screen.query_one("#files").items, "browse")
+        await until(pilot, lambda: mounted(app.screen, ui.Dashboard), "dashboard")
+        await pilot.press("b"); await until(pilot, lambda: mounted(app.screen, ui.Browse) and app.screen.query_one("#files").items, "browse")
         await until(pilot, lambda: app.screen.query_one("#sub-note").display, "note shown")
         running["on"] = False
         await until(pilot, lambda: not app.screen.query_one("#sub-note").display, "note cleared")
@@ -190,8 +190,8 @@ async def test_marks_survive_a_reload_after_a_sync(home, monkeypatch):
     for i in range(6): (b / f"t{i}.txt").write_text("t")
     app = ui.NasSync()
     async with app.run_test(size=(110, 36)) as pilot:
-        await until(pilot, lambda: isinstance(app.screen, ui.Dashboard), "dashboard")
-        await pilot.press("u"); await until(pilot, lambda: isinstance(app.screen, ui.Recover) and app.screen.query_one("#trash").items, "recover")
+        await until(pilot, lambda: mounted(app.screen, ui.Dashboard), "dashboard")
+        await pilot.press("u"); await until(pilot, lambda: mounted(app.screen, ui.Recover) and app.screen.query_one("#trash").items, "recover")
         t = app.screen.query_one("#trash"); t.focus(); t.move_cursor(row=2)
         await pilot.press("space"); await pilot.press("space")          # marks t2 and t3, cursor on t4
         before = [i["path"] for i in t.chosen()]; cur = t.items[t.cursor_row]["path"]
@@ -210,8 +210,8 @@ async def test_marks_are_cleared_after_the_action_that_used_them(home, monkeypat
         f = p.backups / f".bak.1.{n}.txt"; f.parent.mkdir(parents=True, exist_ok=True); f.write_text("old " + n)
     app = ui.NasSync()
     async with app.run_test(size=(110, 36)) as pilot:
-        await until(pilot, lambda: isinstance(app.screen, ui.Dashboard), "dashboard")
-        await pilot.press("u"); await until(pilot, lambda: isinstance(app.screen, ui.Recover) and app.screen.query_one("#old").items, "recover")
+        await until(pilot, lambda: mounted(app.screen, ui.Dashboard), "dashboard")
+        await pilot.press("u"); await until(pilot, lambda: mounted(app.screen, ui.Recover) and app.screen.query_one("#old").items, "recover")
         app.screen.query_one("#tabs", TabbedContent).active = "t-old"; await pilot.pause()
         t = app.screen.query_one("#old"); t.marked = {0, 1}
         await click(pilot, "#unold")

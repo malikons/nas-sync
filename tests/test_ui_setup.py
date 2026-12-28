@@ -26,7 +26,7 @@ async def test_everything(home, size):
         s().query_one("#max_delete", Input).value = "0"; await click(pilot, "#next"); assert s().step == "rules"
         s().query_one("#max_delete", Input).value = "20"; await pilot.pause(); snap(app, tag + "4-rules"); await click(pilot, "#next")
         await until(pilot, lambda: "copy 6 files" in str(s().query_one("#compare", Static).render()), "compare"); snap(app, tag + "5-review"); await click(pilot, "#next")
-        await until(pilot, lambda: isinstance(s(), ui.Dashboard), "dashboard")
+        await until(pilot, lambda: mounted(s(), ui.Dashboard), "dashboard")
         p = c.load_pairs()[0]; ok = lambda n: (lambda: c.read_state(p).get("last_ok", 0) > n and not c.is_running(p))
         await until(pilot, ok(0), "first sync"); assert (nas / "Sync" / "part-1.stl").exists() and (h / "Sync/Photos/a [1].jpg").exists()
         # local delete stays; conflict; review
@@ -58,9 +58,9 @@ async def test_everything(home, size):
         await pilot.press("l"); await pilot.pause(0.5); snap(app, tag + "14-activity"); await pilot.press("escape"); await pilot.pause(0.3)
         await pilot.press("h"); await until(pilot, lambda: "Writable" in str(s().query_one("#rows", Static).render()), "health"); snap(app, tag + "15-health"); await pilot.press("escape"); await pilot.pause(0.3)
         await pilot.press("e"); await pilot.pause(0.4); snap(app, tag + "16-settings"); s().query_one("#name", Input).value = "Shop"; await click(pilot, "#save")
-        await until(pilot, lambda: isinstance(s(), ui.Dashboard) and c.load_pairs()[0].name == "Shop", "save")
+        await until(pilot, lambda: mounted(s(), ui.Dashboard) and c.load_pairs()[0].name == "Shop", "save")
         await pilot.press("p"); await until(pilot, lambda: c.load_pairs()[0].paused, "pause"); await pilot.press("a"); await until(pilot, lambda: mounted(s(), ui.Wizard), "add")
-        await click(pilot, "#back"); await until(pilot, lambda: isinstance(s(), ui.Dashboard), "back"); await pilot.press("e"); await pilot.pause(0.3)
+        await click(pilot, "#back"); await until(pilot, lambda: mounted(s(), ui.Dashboard), "back"); await pilot.press("e"); await pilot.pause(0.3)
         await click(pilot, "#remove"); await click(pilot, "#yes"); await until(pilot, lambda: mounted(s(), ui.Wizard) and not c.load_pairs(), "removed"); assert (h / "Sync/part-1.stl").exists()
         await pilot.pause(0.3)          # let the new screen settle before the app closes
 
@@ -76,7 +76,7 @@ async def test_setup_failing_after_save_is_partly_done(home, monkeypatch, what):
     async with app.run_test(size=(110, 36)) as pilot:
         monkeypatch.setattr(app, "notify", lambda text, **k: seen.append(text))
         await run_wizard(pilot, app, nas)
-        await until(pilot, lambda: isinstance(app.screen, ui.Dashboard), "dashboard despite the failure")
+        await until(pilot, lambda: mounted(app.screen, ui.Dashboard), "dashboard despite the failure")
         assert [p.name for p in c.load_pairs()] == ["Workshop"]
         assert any(f"{what} broke" in t for t in seen), seen
 
@@ -110,5 +110,5 @@ async def test_wizard_back_is_ignored_while_saving(home, monkeypatch):
         assert app.screen.query_one("#back", Button).disabled
         app.screen.action_back(); await pilot.pause()                # Back by key or code: still ignored
         assert isinstance(app.screen, ui.Wizard) and app.screen.step == "review"
-        await until(pilot, lambda: isinstance(app.screen, ui.Dashboard), "dashboard")
+        await until(pilot, lambda: mounted(app.screen, ui.Dashboard), "dashboard")
         assert [x.name for x in c.load_pairs()] == ["Workshop"]
