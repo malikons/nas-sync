@@ -683,8 +683,8 @@ class Dashboard(Screen):
         self.conflicts[p.id] = n
 
     def todo(self, p: Pair, st: dict) -> int:
-        return (1 if st.get("status") == "approval" else 0) + self.conflicts.get(p.id, 0) + len(st.get("failed", [])) \
-            + len(st.get("stuck", []))
+        return (1 if st.get("status") == "approval" else 0) + self.conflicts.get(p.id, 0) \
+            + core.count_of(st, "failed") + core.count_of(st, "stuck")
 
     @staticmethod
     def status(p: Pair, st: dict) -> Text:
@@ -723,11 +723,11 @@ class Dashboard(Screen):
             parts = [f"{e['up']} sent" if e["up"] else "", f"{e['down']} received" if e["down"] else "",
                      f"{e['del_local']} removed here" if e["del_local"] else "",
                      f"{e['del_remote']} removed on the NAS" if e["del_remote"] else "",
-                     f"{e['failed'] and len(e['failed'])} failed" if e["failed"] else ""]
+                     f"{e.get('n_failed', len(e['failed']))} failed" if e["failed"] else ""]
             t.append(", ".join(x for x in parts if x) or "none")
             t.append(f" in {e['seconds']:.0f} s\n")
         if st.get("kept"):
-            t.append(f"{plural(len(st['kept']), 'item')} deleted here but kept on the NAS (press r)\n", DIM)
+            t.append(f"{plural(core.count_of(st, 'kept'), 'item')} deleted here but kept on the NAS (press r)\n", DIM)
         n = self.conflicts.get(p.id, 0)
         if n:
             t.append(f"{plural(n, 'conflict copy', 'conflict copies')} to settle (press r)\n", WARN)
@@ -944,13 +944,13 @@ class Review(Sub):
                     yield Button("Keep the current version", id="keepcur", variant="primary")
                     yield Button("Use the saved copy", id="usecopy")
             with TabPane("Only on the NAS", id="t-kept"):
-                yield Static("You deleted these on this computer. The NAS and your other computers still have them.", classes="lead")
+                yield Static(id="kept-lead", classes="lead")
                 yield PickTable(id="kept")
                 with Horizontal(classes="buttons"):
                     yield Button("Copy back here", id="bring", variant="primary")
                     yield Button("Delete everywhere", id="everywhere", variant="error")
             with TabPane("Problems", id="t-problems"):
-                yield Static("These couldn't be synced. The reason is in the log.", classes="lead")
+                yield Static(id="problems-lead", classes="lead")
                 yield PickTable(id="problems")
         yield Footer(compact=True, show_command_palette=False)
 
@@ -984,6 +984,14 @@ class Review(Sub):
         self.query_one("#approve", Button).label = ("Remove them here too" if self.sides == {"local"} else
                                                     "Remove them from the NAS too" if self.sides == {"nas"} else
                                                     "Remove them on both sides")
+        n_kept, n_bad = core.count_of(st, "kept"), core.count_of(st, "failed") + core.count_of(st, "stuck")
+        shown_bad = len(st.get("failed", [])) + len(st.get("stuck", []))
+        self.query_one("#kept-lead", Static).update(
+            "You deleted these on this computer. The NAS and your other computers still have them." +
+            (f" The first {len(st.get('kept', []))} of {n_kept} are listed." if n_kept > len(st.get("kept", [])) else ""))
+        self.query_one("#problems-lead", Static).update(
+            "These couldn't be synced. The reason is in the log." +
+            (f" The first {shown_bad} of {n_bad} are listed." if n_bad > shown_bad else ""))
         self.query_one("#kept", PickTable).fill(["File or folder"], [{"path": p} for p in st.get("kept", [])], path)
         self.query_one("#problems", PickTable).fill(
             ["File or folder"], [{"path": p} for p in [*st.get("failed", []), *st.get("stuck", [])]], path)
@@ -1165,7 +1173,7 @@ class Activity(Sub):
         for e in self.hist:
             n = lambda v: str(v) if v else Text("–", DIM)
             t.add_row(when(e["time"]), n(e["up"]), n(e["down"]), n(e["del_local"]), n(e["del_remote"]), n(e["conflicts"]),
-                      Text(str(len(e["failed"])), BAD) if e["failed"] else Text("–", DIM), f"{e['seconds']:.0f} s")
+                      Text(str(e.get("n_failed", len(e["failed"]))), BAD) if e["failed"] else Text("–", DIM), f"{e['seconds']:.0f} s")
         if not self.hist:
             self.query_one("#hist-text", Static).update("No changes synced yet.")
         t.focus()
@@ -1240,7 +1248,7 @@ class Settings(Sub):
             self.query_one("#rule-err", Static).update(Text(str(e)))
             return
         p.name = name
-        kept = len(core.read_state(p).get("kept", []))
+        kept = core.count_of(core.read_state(p), "kept")
 
         def save(yes: bool | None = True) -> None:
             if not yes:

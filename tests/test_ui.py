@@ -180,3 +180,16 @@ def test_copied_text_says_what_was_left_alone():
     t = ui.copied_text([{"copied": 1, "skipped": ["d/x.txt"]}])
     assert "1 file" in t and "d/x.txt" in t and "left as it is" in t
     assert ui.copied_text([{"copied": 0, "skipped": ["a", "b", "c", "d"]}]).startswith("Nothing needed copying.")
+
+
+@pytest.mark.asyncio
+async def test_review_says_when_a_list_is_shortened(home):
+    h, nas = home; p = one_pair(h, nas)
+    c.write_state(p, status="ok", kept=[f"k{i}" for i in range(500)], kept_count=600,
+                  failed=["f1"], failed_count=3, stuck=[], stuck_count=0)
+    app = ui.NasSync()
+    async with app.run_test(size=(110, 36)) as pilot:
+        await until(pilot, lambda: isinstance(app.screen, ui.Dashboard), "dashboard")
+        await pilot.press("r"); await until(pilot, lambda: app.screen.query_one("#kept").items, "kept")
+        assert "first 500 of 600" in str(app.screen.query_one("#kept-lead", Static).render())
+        assert "first 1 of 3" in str(app.screen.query_one("#problems-lead", Static).render())

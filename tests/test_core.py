@@ -867,3 +867,26 @@ def test_settling_never_replaces_without_a_backup(w):
     c.settle_conflict(p, con, True)
     assert (Path(p.backups) / ".bak.1798500000.one.txt").read_text() == "an older backup"
     assert (Path(p.backups) / ".bak.1798500001.one.txt").read_text() == "from bb"
+
+
+def test_state_keeps_short_lists_with_full_counts(w):
+    a = w.add("a")
+    for i in range(600): put(a / f"k/{i:03}.txt", "x", -50)
+    w.sync("a")
+    for i in range(600): (a / f"k/{i:03}.txt").unlink()              # kept on the NAS: 600 items
+    st = w.sync("a")
+    assert len(st["kept"]) == 500 and st["kept_count"] == 600 and c.count_of(st, "kept") == 600
+    assert (w.pairs["a"].dir / "state.json").stat().st_size < 60_000
+
+
+def test_failed_list_is_short_with_full_count(w):
+    w.add("a")
+    lines = [f"  failed: f{i}.txt (could not open)" for i in range(700)]
+    fake_plan(w, ["new file ---->            n.txt  ", "", "1 item will be synced, 0 skipped"],
+              tail=finish_lines(lines, 2))
+    st = w.sync("a", expect="error")
+    assert len(st["failed"]) == 500 and st["failed_count"] == 700 and "700 item(s)" in st["message"]
+
+
+def test_old_state_without_counts_still_counts():
+    assert c.count_of({"kept": ["a", "b"]}, "kept") == 2 and c.count_of({}, "kept") == 0

@@ -951,6 +951,15 @@ def sort_plan(items: list[dict]) -> dict:
     return out
 
 
+LIST_LIMIT = 500        # entries of a list kept in the state file; the full count is kept beside it
+
+
+def count_of(st: dict, key: str) -> int:
+    """How many items a state list really has: its saved count, or its length in older state files."""
+    n = st.get(f"{key}_count")
+    return n if isinstance(n, int) else len(st.get(key) or [])
+
+
 # ---------------------------------------------------------------- approvals
 SIDES = ("local", "nas")
 APPROVAL_ID = re.compile(r"^[0-9a-f]{16}$")
@@ -1170,7 +1179,9 @@ def _run(pair: Pair, approve: str | None, preview: bool, full: bool, manual: boo
             raise SyncError("Unison says one side was completely emptied, but its list of changes has no "
                             "deletions. Nothing was changed.")
 
-        stats = {"kept": sets["kept"], "stuck": sets["stuck"]}
+        # Only the first LIST_LIMIT of each list go into the state file, which is rewritten often
+        stats = {"kept": sets["kept"][:LIST_LIMIT], "kept_count": len(sets["kept"]),
+                 "stuck": sets["stuck"][:LIST_LIMIT], "stuck_count": len(sets["stuck"])}
         if asked:
             # Per side that loses files. The total is what Unison syncs there. The deletions are everything
             # that would disappear: Unison removes a deleted folder with the ignored files inside it too.
@@ -1187,7 +1198,9 @@ def _run(pair: Pair, approve: str | None, preview: bool, full: bool, manual: boo
                 say("q\n")
                 proc.wait(30)
                 return finish(before.get("status") or "never", before.get("message", ""),
-                              preview={**{k: v[:500] for k, v in sets.items()}, "n_delete": n_del, "time": time.time()},
+                              preview={**{k: v[:LIST_LIMIT] for k, v in sets.items()},
+                                       **{f"{k}_count": len(v) for k, v in sets.items()},
+                                       "n_delete": n_del, "time": time.time()},
                               **stats)
             share = any(n >= 5 and n * 2 >= len(synced_files(_side_root(pair, side), ign))
                         for side, n in per_side.items() if n)
@@ -1206,8 +1219,8 @@ def _run(pair: Pair, approve: str | None, preview: bool, full: bool, manual: boo
                          "side has no copy of them." if unsynced else "")
                 return finish("approval", f"{n_del} files were {where}.{never} Nothing was changed.{again} "
                                           "Review and approve first.",
-                              pending=[x["path"] for x in manifest][:500],
-                              pending_sides=[x["side"] for x in manifest][:500],
+                              pending=[x["path"] for x in manifest][:LIST_LIMIT],
+                              pending_sides=[x["side"] for x in manifest][:LIST_LIMIT],
                               pending_count=n_del, pending_id=pid_, **stats)
             say("y\n" if buf.endswith(PROCEED_Q) else "g\n")
             write_state(pair, phase="Copying changes")
@@ -1226,7 +1239,9 @@ def _run(pair: Pair, approve: str | None, preview: bool, full: bool, manual: boo
                     write_state(pair, progress=[int(x) for x in m[-1]])
         elif preview and proc.wait() in (0, 1):
             return finish(before.get("status") or "never", before.get("message", ""),
-                          preview={**sets, "n_delete": 0, "time": time.time()}, **stats)
+                          preview={**{k: v[:LIST_LIMIT] for k, v in sets.items()},
+                                   **{f"{k}_count": len(v) for k, v in sets.items()},
+                                   "n_delete": 0, "time": time.time()}, **stats)
         rc = proc.wait()
         interrupted_msg = interrupted[0] if interrupted else None
 
@@ -1251,10 +1266,12 @@ def _run(pair: Pair, approve: str | None, preview: bool, full: bool, manual: boo
         done = {k: len(sets[k]) for k in ("up", "down", "del_local", "del_remote", "conflicts")}
         if plan and (any(done.values()) or failed):
             _add_history(pair, {"time": started, "seconds": round(time.time() - started, 1), **done,
-                                "failed": failed[:100], "items": {k: sets[k][:200] for k in done}})
+                                "failed": failed[:100], "n_failed": len(failed),
+                                "items": {k: sets[k][:200] for k in done}})
         # Exit 1 is normal when local deletions are kept on the NAS: accept it only if that is all it skipped
         good = not failed and not fatal and (rc == 0 or (rc == 1 and only_kept_skipped(buf, sets["kept"])))
-        extra = dict(failed=failed, last_ok=time.time() if good else before.get("last_ok"),
+        extra = dict(failed=failed[:LIST_LIMIT], failed_count=len(failed),
+                     last_ok=time.time() if good else before.get("last_ok"),
                      pending=[], pending_sides=[], pending_count=0, pending_id=None, last=done, preview=None, **stats)
         if good:
             return finish("ok", "", **extra)
