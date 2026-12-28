@@ -1058,3 +1058,29 @@ def test_stop_signals_the_sync_even_if_its_folder_cant_be_tidied(w, monkeypatch)
     finally:
         os.chmod(p.dir, 0o755); os.chmod(p.dir / "waiting", 0o755)
     assert killed[:1] == [424242]
+
+
+def test_stop_notes_the_stop_before_signalling(w, monkeypatch):
+    a, *_ = three(w); w.use("a"); p = w.pairs["a"]
+    c.write_state(p, pid=424242)
+    seen = []
+    monkeypatch.setattr(c, "is_running", lambda pair: True)
+    monkeypatch.setattr(c.os, "kill", lambda pid, sig: seen.append(c.stopped_since(p, time.time() - 5)))
+    c.stop_run(p)
+    assert seen == [True]               # a waiting run that gets the lock next already sees the stop
+
+
+def test_trashing_reports_each_item_as_it_moves(w, monkeypatch):
+    a, *_ = three(w); w.use("a"); p = w.pairs["a"]
+    put(w.nas / "x.txt", "x"); put(w.nas / "y.txt", "y")
+    real, calls, moved = os.rename, [], []
+
+    def rename(s, d):
+        calls.append(s)
+        if len(calls) == 2:
+            raise OSError(28, "No space left on device")
+        return real(s, d)
+    monkeypatch.setattr(c.os, "rename", rename)
+    with pytest.raises(OSError):
+        c.delete_everywhere(p, ["x.txt", "y.txt"], moved=moved.append)
+    assert moved == ["x.txt"]

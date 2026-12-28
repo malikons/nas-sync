@@ -1490,11 +1490,15 @@ def stopped_since(pair: Pair, t: float) -> bool:
 
 
 def stop_run(pair: Pair) -> None:
-    """Stop the running sync, and every requested one still waiting for it or still starting. The running
-    sync is signalled first; each later step is best effort, so no file problem keeps a sync going."""
+    """Stop the running sync, and every requested one still waiting for it or still starting. Each step is
+    best effort, so no file problem keeps a sync going."""
     signalled = set()
-    with _requests_guard:
-        ours = {r: v for r, v in _requests.items() if v[0].id == pair.id}
+    try:
+        # First: a run waiting for the folder checks this note when it gets the lock, which can be as soon
+        # as the running sync below is signalled and lets go
+        write_stop(pair)
+    except OSError:
+        pass                    # can't be noted (full disk): still stop what can be reached
     try:
         pid = int(read_state(pair).get("pid") or 0)
         if pid and is_running(pair):
@@ -1502,13 +1506,8 @@ def stop_run(pair: Pair) -> None:
             signalled.add(pid)
     except (OSError, ValueError):
         pass
-    try:
-        write_stop(pair)
-    except OSError:
-        pass                    # can't be noted (full disk): still stop what can be reached
     with _requests_guard:       # stopped on purpose: not something to report as a failed start
-        for req in ours:
-            _requests.pop(req, None)
+        ours = {r: _requests.pop(r) for r in [r for r, v in _requests.items() if v[0].id == pair.id]}
     for _p, proc, log in ours.values():
         if proc.poll() is None and proc.pid not in signalled:     # one signal per process is enough
             try:
@@ -1632,7 +1631,7 @@ def list_dir(pair: Pair, rel: str) -> list[dict]:
 
 
 @locked
-def delete_everywhere(pair: Pair, rels: list[str]) -> int:
+def delete_everywhere(pair: Pair, rels: list[str], moved=None) -> int:
     """Move items to the NAS trash. The next sync removes them from every machine."""
     need_both(pair)
     host = re.sub(r"[^A-Za-z0-9-]", "", socket.gethostname()) or "machine"
@@ -1661,6 +1660,8 @@ def delete_everywhere(pair: Pair, rels: list[str]) -> int:
         dst.parent.mkdir(parents=True, exist_ok=True)
         os.rename(src, dst)
         n += 1
+        if moved:
+            moved(rel)          # in the trash now, even if a later item fails
     return n
 
 

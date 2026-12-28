@@ -1123,8 +1123,8 @@ class Browse(Sub):
         rels = [g["path"] for g in items]
         try:
             aid = core.approve_paths(self.pair, "local", rels)      # what this machine has now, nothing more
-            n = core.delete_everywhere(self.pair, rels)
-            used.done(*items)                                       # moved to the trash, all or nothing
+            by_path = {g["path"]: g for g in items}
+            n = core.delete_everywhere(self.pair, rels, moved=lambda r: used.done(by_path[r]))
             core.start_run(self.pair, "--approve", aid)
         except (SyncError, OSError) as e:
             self.fail(e)
@@ -1363,8 +1363,8 @@ class Review(Sub):
             got = [i["path"] for i in items]
 
             def trash() -> None:
-                core.delete_everywhere(p, got)      # all or nothing
-                took.done(*items)
+                by_path = {i["path"]: i for i in items}
+                core.delete_everywhere(p, got, moved=lambda r: took.done(by_path[r]))
 
             def go2(yes: bool | None) -> None:
                 if yes:
