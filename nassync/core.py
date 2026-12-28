@@ -1131,7 +1131,10 @@ def run(pair: Pair, approve: str | None = None, preview: bool = False, full: boo
     wait: how long to wait for a sync or change that is running, instead of returning "busy".
     request: the id start_run gave this run; it is recorded in the state once the sync really starts."""
     waited = False
-    asked = stop_count(pair)        # a Stop after this point cancels this run, if it has to wait
+    try:
+        asked = stop_count(pair)    # a Stop after this point cancels this run, if it has to wait
+    except (OSError, ValueError):
+        asked = None                # can't tell: if it has to wait, it doesn't go ahead afterwards
     try:
         lock = pair_lock(pair, reentrant=False)     # never sync in the middle of a change
         try:
@@ -1147,8 +1150,14 @@ def run(pair: Pair, approve: str | None = None, preview: bool = False, full: boo
         return {**read_state(pair), "status": "error",
                 "message": f"nas-sync can't use its data folder {pair.dir} ({e.strerror}). Nothing was changed."}
     try:
-        if waited and stop_count(pair) > asked:
-            return {"status": "skipped", "message": f"Skipped: syncs of “{pair.name}” were stopped while this one waited."}
+        if waited:
+            try:
+                stopped = asked is None or stop_count(pair) > asked
+            except (OSError, ValueError):
+                stopped = True      # can't tell whether a Stop came: the safe answer is not to sync
+            if stopped:
+                return {"status": "skipped",
+                        "message": f"Skipped: syncs of “{pair.name}” were stopped while this one waited."}
         if waited:
             # Hours may have passed: sync the folder as it is set up now, or not at all
             try:
@@ -1166,13 +1175,13 @@ def run(pair: Pair, approve: str | None = None, preview: bool = False, full: boo
         lock.__exit__(None, None, None)
 
 
-def _wait_for_lock(pair: Pair, wait: float, asked: int):
+def _wait_for_lock(pair: Pair, wait: float, asked: int | None):
     """Wait for the sync or change that holds the pair, listed under waiting/ with the stop count it was
     asked under, so that a later Stop cancels it and an earlier one doesn't."""
     d = pair.dir / "waiting"
     d.mkdir(parents=True, exist_ok=True)
     me = d / str(os.getpid())
-    me.write_text(f"{asked}\n")
+    write_atomic(me, f"{-1 if asked is None else asked}\n")    # whole or not there: never half written
     try:
         lock = pair_lock(pair, reentrant=False, wait=wait)
         lock.__enter__()
@@ -1478,20 +1487,24 @@ def failed_requests() -> list[tuple[Pair, str]]:
 
 
 def stop_count(pair: Pair) -> int:
-    """How many times syncs of this folder were stopped. A count, not a time: clocks can't misorder it."""
+    """How many times syncs of this folder were stopped. A count, not a time: clocks can't misorder it.
+    0 only if no stop was ever counted; a file that can't be read or makes no sense raises (OSError or
+    ValueError), so it is never mistaken for a reset."""
     try:
         return int((pair.dir / "stopped").read_text())
-    except (OSError, ValueError):
+    except FileNotFoundError:
         return 0
 
 
 def write_stop(pair: Pair) -> int:
     """Count a stop, so a requested sync asked for before it, and only getting the folder later, doesn't go
-    ahead. Returns the new count."""
+    ahead. Under a lock, so two stops at once count twice. Returns the new count."""
     pair.dir.mkdir(parents=True, exist_ok=True)
-    n = stop_count(pair) + 1
-    write_atomic(pair.dir / "stopped", f"{n}\n")
-    return n
+    with open(pair.dir / "stopped.lock", "a") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        n = stop_count(pair) + 1
+        write_atomic(pair.dir / "stopped", f"{n}\n")
+        return n
 
 
 def stop_run(pair: Pair) -> None:
@@ -1500,13 +1513,16 @@ def stop_run(pair: Pair) -> None:
     signalled = set()
     with _requests_guard:       # the requests made before Stop was pressed are the ones it stops
         mine = [r for r, v in _requests.items() if v[0].id == pair.id]
-    count = None
+    try:
+        target = stop_count(pair) + 1   # waiters asked under an older count are this Stop's to cancel
+    except (OSError, ValueError):
+        target = None                   # can't tell: cancel every waiter (Stop means stop)
     try:
         # Then the note: a run waiting for the folder checks it when it gets the lock, which can be as soon
         # as the running sync below is signalled and lets go. A request made after the list above but
         # before this note skips itself when its turn comes, and says why.
-        count = write_stop(pair)
-    except OSError:
+        target = write_stop(pair)
+    except (OSError, ValueError):
         pass                    # can't be noted (full disk): still stop what can be reached
     try:
         pid = int(read_state(pair).get("pid") or 0)
@@ -1534,15 +1550,17 @@ def stop_run(pair: Pair) -> None:
         waiting = []
     for f in waiting:
         try:
-            pid = int(f.name)
-            asked = int(f.read_text() or 0)
-            if count is not None and asked >= count:
-                continue        # asked for after this Stop: not its business
+            pid, asked = int(f.name), int(f.read_text())
+        except (OSError, ValueError):
+            continue            # a temporary file, or one being written: left alone
+        if target is not None and asked >= target:
+            continue            # asked for after this Stop: not its business
+        try:
             cmd = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
             if pid not in signalled and b"run" in cmd and pair.id.encode() in cmd:  # ours, not a reused pid
                 os.kill(pid, signal.SIGTERM)
-        except (OSError, ValueError):
-            pass
+        except OSError:
+            pass                # gone already
         try:
             f.unlink(missing_ok=True)
         except OSError:

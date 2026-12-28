@@ -1160,3 +1160,38 @@ def test_an_item_under_a_folder_that_became_a_file_counts_as_gone(w):
     moved = []
     assert c.delete_everywhere(p, ["a/b", "c.txt"], moved=moved.append) == 1
     assert sorted(moved) == ["a/b", "c.txt"]
+
+
+def test_two_stops_at_once_count_twice(w):
+    import threading
+    a, *_ = three(w); w.use("a"); p = w.pairs["a"]
+    ts = [threading.Thread(target=c.write_stop, args=(p,)) for _ in range(20)]
+    for t in ts: t.start()
+    for t in ts: t.join()
+    assert c.stop_count(p) == 20
+
+
+def test_an_unreadable_stop_count_is_never_a_reset(w, monkeypatch):
+    a, *_ = three(w); w.use("a"); p = w.pairs["a"]
+    (p.dir / "stopped").write_text("garbled")
+    with pytest.raises(ValueError):
+        c.stop_count(p)
+    with pytest.raises(ValueError):
+        c.write_stop(p)                  # refuses rather than starting again at 1
+    assert (p.dir / "stopped").read_text() == "garbled"
+
+
+def test_stop_without_a_note_still_spares_newer_waiters(w, monkeypatch):
+    a, *_ = three(w); w.use("a"); p = w.pairs["a"]
+    (p.dir / "stopped").write_text("4\n")
+    (p.dir / "waiting").mkdir()
+    newer = p.dir / "waiting" / str(os.getpid()); newer.write_text("5\n")      # asked after this Stop's count
+    half = p.dir / "waiting" / "12345"; half.write_text("")                    # being written
+    monkeypatch.setattr(c, "write_stop", lambda pair: (_ for _ in ()).throw(OSError(28, "No space left on device")))
+    killed, real_kill = [], os.kill
+    monkeypatch.setattr(c.os, "kill", lambda pid, sig: killed.append(pid))
+    try:
+        c.stop_run(p)
+    finally:
+        monkeypatch.setattr(c.os, "kill", real_kill)
+    assert killed == [] and newer.exists() and half.exists()
