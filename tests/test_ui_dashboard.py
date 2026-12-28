@@ -123,3 +123,32 @@ async def test_history_shows_conflicts_and_says_when_a_list_is_cut(home, monkeyp
         await until(pilot, lambda: "2 changed on both sides" in str(app.screen.query_one("#detail-text", Static).render()), "summary")
         await pilot.press("l"); await until(pilot, lambda: isinstance(app.screen, ui.Activity), "log")
         await until(pilot, lambda: "and 250 more" in str(app.screen.query_one("#hist-text", Static).render()), "cut list")
+
+
+@pytest.mark.asyncio
+async def test_sync_now_that_cant_start_is_an_error_not_a_crash(home, monkeypatch):
+    h, nas = home; p = one_pair(h, nas)
+    monkeypatch.setattr(c, "start_run", lambda *a: (_ for _ in ()).throw(PermissionError(13, "Permission denied", "/x/starts")))
+    seen = []
+    app = ui.NasSync()
+    async with app.run_test(size=(110, 36)) as pilot:
+        await until(pilot, lambda: isinstance(app.screen, ui.Dashboard), "dashboard")
+        monkeypatch.setattr(app.screen, "notify", lambda text, **k: seen.append(text))
+        await pilot.press("s"); await pilot.pause(0.2)
+        assert app.is_running and any("Permission denied" in t for t in seen), seen
+
+
+@pytest.mark.asyncio
+async def test_a_second_save_while_saving_is_refused_not_lost(home, monkeypatch):
+    h, nas = home; p = one_pair(h, nas)
+    slow(monkeypatch, "apply_schedule", lambda *a: True, 1.0)
+    seen = []
+    app = ui.NasSync()
+    async with app.run_test(size=(110, 36)) as pilot:
+        await until(pilot, lambda: isinstance(app.screen, ui.Dashboard), "dashboard")
+        await pilot.press("e"); await until(pilot, lambda: isinstance(app.screen, ui.Settings), "settings")
+        monkeypatch.setattr(app.screen, "notify", lambda text, **k: seen.append(text))
+        await pilot.press("ctrl+s"); await pilot.pause(0.1)
+        app.screen.query_one("#name", Input).value = "Changed"; await pilot.pause()
+        await pilot.press("ctrl+s"); await pilot.pause(0.1)
+        assert c.load_pairs()[0].name == "Docs" and any("still being saved" in t for t in seen), seen

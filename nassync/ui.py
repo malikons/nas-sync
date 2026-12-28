@@ -149,15 +149,32 @@ class PickTable(DataTable):
         self.items: list[dict] = []
         self.marked: set[int] = set()
 
+    @staticmethod
+    def key(item: dict) -> tuple:
+        return item.get("batch"), item.get("file"), item.get("path"), item.get("orig")
+
     def fill(self, columns: list[str], items: list[dict], row) -> None:
+        """Show items. Marks and the cursor stay on the same items when the list is refilled (a reload after a
+        sync), so an action never lands on an item that merely moved into the marked or current row."""
+        marked = {self.key(self.items[i]) for i in self.marked if i < len(self.items)}
+        cur = self.key(self.items[self.cursor_row]) if self.items and 0 <= self.cursor_row < len(self.items) else None
         self.clear(columns=True)
         self.marked.clear()
         self.items = items
         self.add_column(" ", width=1, key="mark")
         for col in columns:
             self.add_column(col, key=col)
+        at = None
         for i, it in enumerate(items):
-            self.add_row("", *row(it), key=str(i))
+            k = self.key(it)
+            on = k in marked
+            if on:
+                self.marked.add(i)
+            if k == cur:
+                at = i
+            self.add_row(Text("●", HI) if on else "", *row(it), key=str(i))
+        if at is not None:
+            self.move_cursor(row=at)
 
     def action_mark(self) -> None:
         if not self.items or self.cursor_row >= len(self.items):
@@ -900,7 +917,11 @@ class Dashboard(Fresh, Screen):
         if p and core.is_running(p):
             self.notify("This folder is already syncing. Press x to stop it.")
         elif p:
-            core.start_run(p)
+            try:
+                core.start_run(p)
+            except (SyncError, OSError) as e:
+                self.notify(f"The sync didn't start: {error_text(e)}", severity="error", markup=False)
+                return
             self.notify(f"Syncing “{p.name}”. You can close this window; it carries on.", markup=False)
 
     def action_stop(self) -> None:
@@ -1001,6 +1022,7 @@ class Browse(Sub):
                 self.shown = self.PAGE          # a new folder starts at its first page
             self._shown_rel, self.rel, self.items = rel, rel, items
             self.show_page()
+            self.gate()
             self.query_one("#files", PickTable).focus()
         self.later("load", n, done)
 
@@ -1475,6 +1497,9 @@ class Settings(Sub):
 
     @on(Button.Pressed, "#save")
     def action_save(self) -> None:
+        if self.saving:         # saving the first press would be lost on the timer: refuse, don't drop
+            self.notify("The settings are still being saved. Try again in a moment.", markup=False)
+            return
         pairs = core.load_pairs()
         p = next(x for x in pairs if x.id == self.pair.id)
         was = p.protect
@@ -1535,8 +1560,13 @@ class Settings(Sub):
     @on(Button.Pressed, "#full")
     def _full(self) -> None:
         def go(yes: bool | None) -> None:
-            if yes:
+            if not yes:
+                return
+            try:
                 core.start_run(self.pair, "--full")
+            except (SyncError, OSError) as e:
+                self.notify(f"The full check didn't start: {error_text(e)}", severity="error", markup=False)
+            else:
                 self.notify("The full check has started. Follow it on the main screen.")
         self.app.push_screen(Ask("Run a full check?", "It reads every file on both sides to find differences that size and date don't "
                                  "show. Over a slow link this downloads the whole folder, so it can take hours.", "Run it"), go)

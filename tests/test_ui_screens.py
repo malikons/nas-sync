@@ -168,3 +168,36 @@ async def test_restoring_many_shows_progress_and_x_stops_it(home, monkeypatch):
         await until(pilot, lambda: any("Stopped after" in x for x in seen), "stopped")
         restored = len(list((nas / "Docs").glob("t*.txt")))
         assert 0 < restored < 30 and any(f"Restored {restored} items. Stopped after {restored} of 30." == x for x in seen), seen
+
+
+@pytest.mark.asyncio
+async def test_browse_note_clears_when_the_sync_ends(home, monkeypatch):
+    h, nas = home; p = one_pair(h, nas); (nas / "Docs" / "x.txt").write_text("x")
+    running = {"on": True}; monkeypatch.setattr(c, "is_running", lambda pair: running["on"])
+    app = ui.NasSync()
+    async with app.run_test(size=(110, 36)) as pilot:
+        await until(pilot, lambda: isinstance(app.screen, ui.Dashboard), "dashboard")
+        await pilot.press("b"); await until(pilot, lambda: isinstance(app.screen, ui.Browse) and app.screen.query_one("#files").items, "browse")
+        await until(pilot, lambda: app.screen.query_one("#sub-note").display, "note shown")
+        running["on"] = False
+        await until(pilot, lambda: not app.screen.query_one("#sub-note").display, "note cleared")
+
+
+@pytest.mark.asyncio
+async def test_marks_survive_a_reload_after_a_sync(home, monkeypatch):
+    h, nas = home; p = one_pair(h, nas)
+    b = nas / "Docs" / c.TRASH / "2026-12-28_201500_host"; b.mkdir(parents=True)
+    for i in range(6): (b / f"t{i}.txt").write_text("t")
+    app = ui.NasSync()
+    async with app.run_test(size=(110, 36)) as pilot:
+        await until(pilot, lambda: isinstance(app.screen, ui.Dashboard), "dashboard")
+        await pilot.press("u"); await until(pilot, lambda: isinstance(app.screen, ui.Recover) and app.screen.query_one("#trash").items, "recover")
+        t = app.screen.query_one("#trash"); t.focus(); t.move_cursor(row=2)
+        await pilot.press("space"); await pilot.press("space")          # marks t2 and t3, cursor on t4
+        before = [i["path"] for i in t.chosen()]; cur = t.items[t.cursor_row]["path"]
+        (b / "t0.txt").unlink()                                          # the list changes too
+        c.write_state(p, status="ok", finished=time.time() + 5)
+        await until(pilot, lambda: len(app.screen.query_one("#trash").items) == 5, "reloaded")
+        t = app.screen.query_one("#trash")
+        assert [i["path"] for i in t.chosen()] == before == ["t2.txt", "t3.txt"]
+        assert t.items[t.cursor_row]["path"] == cur
