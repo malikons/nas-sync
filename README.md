@@ -31,3 +31,6 @@ dependency, edit `requirements.in` and lock it again with the command at the top
 `python3 -m pytest tests` runs the tests (needs Python 3.12+, `textual`, `pytest`, `pytest-asyncio` and Unison). They
 never touch your real systemd, home folder or NAS. `NAS_SYNC_BUILD_TESTS=1` adds the build tests (network needed), and
 `NAS_SYNC_OLDEST_PYTHON=/path/to/python3.12` also smoke-tests the built app on the oldest supported Python.
+
+GitHub Actions runs the tests on Python 3.12 to 3.15 against Unison 2.52, 2.53 and 2.54, and checks that two builds
+are identical and that the built file runs a real sync on Python 3.12 and 3.14 (`.github/workflows/ci.yml`).
