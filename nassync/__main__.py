@@ -17,13 +17,18 @@ def main() -> int:
     r.add_argument("--preview", action="store_true", help="work out the changes without making them")
     r.add_argument("--full", action="store_true", help="compare file contents, not just dates (slow)")
     r.add_argument("--manual", action="store_true", help=argparse.SUPPRESS)
+    r.add_argument("--timer", action="store_true", help=argparse.SUPPRESS)
     sub.add_parser("status", help="show every folder's state")
     sub.add_parser("doctor", help="check that everything works")
     sub.add_parser("uninstall", help="remove the timers and the app, and keep all files")
     a = ap.parse_args()
     try:
         if a.cmd == "run":
-            st = core.run(core.find_pair(a.folder), a.approve, a.preview, a.full, a.manual)
+            pair = core.find_pair(a.folder)
+            if a.timer and pair.paused:
+                print("paused: automatic syncs of this folder are off")
+                return 0
+            st = core.run(pair, a.approve, a.preview, a.full, a.manual)
             if st.get("busy"):
                 print("A sync of this folder is already running.")
                 return 0
@@ -44,9 +49,11 @@ def main() -> int:
                 print({"ok": " ok ", "warn": "WARN", "bad": "FAIL"}[level], f"{title}: {detail}")
             return int(any(x[0] == "bad" for x in rows))
         if a.cmd == "uninstall":
-            core.uninstall()
+            problems = core.uninstall()
             print(f"Removed. Your files, plus the settings in {core.config_dir()} and backups in {core.data_dir()}, are still there.")
-            return 0
+            for x in problems:
+                print("Warning:", x)
+            return 1 if problems else 0
         from .ui import NasSync
         NasSync().run()
         return 0

@@ -219,11 +219,12 @@ def test_mount_script(tmp_path):
 
 def test_units(w, host_guard):
     w.add("a"); p = w.pairs["a"]; p.name = "50% off"; c.apply_schedule(p)
-    s = (c.units_dir() / "nas-sync-docs.service").read_text(); assert "50%% off" in s and '"run" "docs"' in s
+    s = (c.units_dir() / "nas-sync-docs.service").read_text(); assert "50%% off" in s and '"run" "docs" "--timer"' in s
     c.remove_schedule(p); assert not list(c.units_dir().glob("nas-sync-docs*"))
     assert host_guard.calls("systemctl") == [
         "systemctl --user show-environment", "systemctl --user daemon-reload",
         "systemctl --user enable nas-sync-docs.timer", "systemctl --user restart nas-sync-docs.timer",
+        "systemctl --user is-active --quiet nas-sync-docs.timer",
         "systemctl --user disable --now nas-sync-docs.timer", "systemctl --user daemon-reload"]
 
 

@@ -150,3 +150,26 @@ async def test_setup_failing_after_save_is_partly_done(home, monkeypatch, what):
         await until(pilot, lambda: isinstance(app.screen, ui.Dashboard), "dashboard despite the failure")
         assert [p.name for p in c.load_pairs()] == ["Workshop"]
         assert any(f"{what} broke" in t for t in seen), seen
+
+
+def one_pair(h, nas):
+    p = c.connect(c.Pair(id="docs", name="Docs", local=str(h / "Docs"), remote=str(nas / "Docs"), notify=False))
+    c.save_pairs([p]); return p
+
+
+@pytest.mark.asyncio
+async def test_pause_and_remove_show_timer_problems(home, monkeypatch):
+    h, nas = home; p = one_pair(h, nas); c.apply_schedule(p)
+    monkeypatch.setenv("FAKE_SYSTEMCTL_FAIL", "disable")
+    seen = []
+    app = ui.NasSync()
+    async with app.run_test(size=(110, 36)) as pilot:
+        monkeypatch.setattr(app, "notify", lambda text, **k: seen.append(text))
+        await until(pilot, lambda: isinstance(app.screen, ui.Dashboard), "dashboard")
+        monkeypatch.setattr(app.screen, "notify", lambda text, **k: seen.append(text))
+        await pilot.press("p"); await until(pilot, lambda: c.load_pairs()[0].paused and seen, "pause")
+        assert any("couldn't be paused" in t for t in seen), seen
+        seen.clear(); await pilot.press("e"); await pilot.pause(0.3)
+        await click(pilot, "#remove"); await click(pilot, "#yes")
+        await until(pilot, lambda: not c.load_pairs() and seen, "removed")
+        assert any("wasn't removed cleanly" in t for t in seen), seen

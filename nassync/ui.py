@@ -749,6 +749,7 @@ class Dashboard(Screen):
         cur = self.current
         if not cur:
             return
+
         def flip(p: Pair, _all) -> None:
             p.paused = not p.paused
         try:
@@ -756,9 +757,12 @@ class Dashboard(Screen):
         except SyncError as e:
             self.app.call_from_thread(self.notify, str(e), severity="error", markup=False)
             return
-        core.apply_schedule(p)
+        warn = core.apply_schedule(p)
         self.app.call_from_thread(self.reload)
-        self.app.call_from_thread(self.notify, "Paused. “Sync now” still works." if p.paused else "Resumed.")
+        if warn:
+            self.app.call_from_thread(self.notify, warn, severity="warning", timeout=12, markup=False)
+        else:
+            self.app.call_from_thread(self.notify, "Paused. “Sync now” still works." if p.paused else "Resumed.")
 
     def action_browse(self) -> None:
         self.current and self.app.push_screen(Browse(self.current))
@@ -1293,7 +1297,9 @@ class Settings(Sub):
         def go(yes: bool | None) -> None:
             if yes:
                 core.stop_run(self.pair)
-                core.remove_schedule(self.pair)
+                warn = core.remove_schedule(self.pair)
+                if warn:
+                    self.app.notify(warn, severity="warning", timeout=12, markup=False)
 
                 def drop(pairs: list[Pair]) -> None:
                     pairs[:] = [x for x in pairs if x.id != self.pair.id]

@@ -519,10 +519,22 @@ def unit(pair: Pair) -> str:
     return f"{APP}-{pair.id}"
 
 
+def _sd(*args: str) -> str | None:
+    """Run systemctl --user; None if it worked, else what went wrong."""
+    r = systemctl(*args)
+    return None if r.returncode == 0 else (r.stderr.strip() or r.stdout.strip() or f"exit code {r.returncode}")
+
+
+def _timer_active(pair: Pair) -> bool:
+    return systemctl("is-active", "--quiet", f"{unit(pair)}.timer").returncode == 0
+
+
 def apply_schedule(pair: Pair) -> str | None:
-    """Create or update the timer. Returns a warning, or None if all is well."""
+    """Create or update the timer and check that systemd did what was asked.
+    Returns a warning saying what didn't work, or None if all is well."""
     d = units_dir()
-    cmd = " ".join(_sd_quote(c) for c in [*self_command(), "run", pair.id])
+    # --timer: a run started by the timer does nothing while the folder is paused, even if pausing failed
+    cmd = " ".join(_sd_quote(c) for c in [*self_command(), "run", pair.id, "--timer"])
     name = pair.name.replace("%", "%%").replace("\n", " ")
     write_atomic(d / f"{unit(pair)}.service",
                  f"[Unit]\nDescription=NAS sync: {name}\n\n[Service]\nType=oneshot\nExecStart={cmd}\n"
@@ -532,20 +544,40 @@ def apply_schedule(pair: Pair) -> str | None:
                  f"OnUnitInactiveSec={pair.interval}min\nRandomizedDelaySec=20\n\n[Install]\nWantedBy=timers.target\n")
     if not scheduler_ok():
         return "This system has no systemd user session, so folders sync only when you press “Sync now”."
-    systemctl("daemon-reload")
+    if err := _sd("daemon-reload"):
+        return f"systemd didn't load the new timer settings ({err})."
+    t = f"{unit(pair)}.timer"
     if pair.paused:
-        systemctl("disable", "--now", f"{unit(pair)}.timer")
+        err = _sd("disable", "--now", t)
+        if err or _timer_active(pair):
+            return (f"The timer couldn't be paused ({err or 'systemd still reports it running'}). "
+                    "Automatic syncs of this folder are skipped anyway while it is paused.")
         return None
-    systemctl("enable", f"{unit(pair)}.timer")
-    r = systemctl("restart", f"{unit(pair)}.timer")
-    return None if r.returncode == 0 else f"The timer didn't start: {r.stderr.strip()}"
+    for step in (("enable", t), ("restart", t)):
+        if err := _sd(*step):
+            return f"The timer didn't start ({step[0]}: {err})."
+    if not _timer_active(pair):
+        return "The timer didn't start: systemd reports it isn't running."
+    return None
 
 
-def remove_schedule(pair: Pair) -> None:
-    systemctl("disable", "--now", f"{unit(pair)}.timer")
+def remove_schedule(pair: Pair) -> str | None:
+    """Stop and remove the timer. The unit files are removed even if systemd fails.
+    Returns a warning saying what didn't work, or None."""
+    problems = []
+    if err := _sd("disable", "--now", f"{unit(pair)}.timer"):
+        problems.append(f"stopping the timer failed ({err})")
     for ext in ("service", "timer"):
-        (units_dir() / f"{unit(pair)}.{ext}").unlink(missing_ok=True)
-    systemctl("daemon-reload")
+        try:
+            (units_dir() / f"{unit(pair)}.{ext}").unlink(missing_ok=True)
+        except OSError as e:
+            problems.append(f"{e.filename} couldn't be removed ({e.strerror})")
+    if err := _sd("daemon-reload"):
+        problems.append(f"systemd didn't reload ({err})")
+    if not problems:
+        return None
+    return ("The timer wasn't removed cleanly: " + "; ".join(problems) +
+            ". It can't sync this folder any more, because the folder is no longer set up.")
 
 
 def old_script_present() -> bool:
@@ -1559,8 +1591,8 @@ def size_text(n: float) -> str:
     return ""
 
 
-def uninstall() -> None:
-    """Remove timers and the app. Settings, history and every synced file stay."""
-    for p in load_pairs():
-        remove_schedule(p)
+def uninstall() -> list[str]:
+    """Remove timers and the app. Settings, history and every synced file stay. Returns any problems."""
+    problems = [f"{p.name}: {w}" for p in load_pairs() if (w := remove_schedule(p))]
     install_path().unlink(missing_ok=True)
+    return problems

@@ -129,6 +129,26 @@ printf '%s\\n' "$(basename "$0") $*" >> "$NAS_SYNC_TEST_HOSTLOG"
 exit 0
 """
 
+# systemctl also remembers which units run, and fails the commands named in $FAKE_SYSTEMCTL_FAIL
+FAKE_SYSTEMCTL = """#!/bin/sh
+printf '%s\\n' "systemctl $*" >> "$NAS_SYNC_TEST_HOSTLOG"
+[ "$1" = --user ] && shift
+cmd=$1; shift
+for f in $FAKE_SYSTEMCTL_FAIL; do
+  [ "$f" = "$cmd" ] && { echo "Failed to $cmd: fake failure" >&2; exit 1; }
+done
+state="$NAS_SYNC_TEST_HOSTLOG.active"; touch "$state"
+[ "$1" = --now ] && { now=1; shift; }
+[ "$1" = --quiet ] && shift
+case $cmd in
+  start|restart) for u; do echo "$u" >> "$state"; done ;;
+  stop) for u; do grep -vx "$u" "$state" > "$state.t"; mv "$state.t" "$state"; done ;;
+  disable) [ -n "$now" ] && for u; do grep -vx "$u" "$state" > "$state.t"; mv "$state.t" "$state"; done ;;
+  is-active) grep -qx "$1" "$state" || exit 3 ;;
+esac
+exit 0
+"""
+
 
 class Host:
     def __init__(self, log: Path):
@@ -145,11 +165,12 @@ def host_guard(tmp_path_factory, monkeypatch):
     fake = base / "bin"
     fake.mkdir()
     for tool in HOST_TOOLS:
-        (fake / tool).write_text(FAKE)
+        (fake / tool).write_text(FAKE_SYSTEMCTL if tool == "systemctl" else FAKE)
         (fake / tool).chmod(0o755)
     log = base / "host.log"
     monkeypatch.setenv("NAS_SYNC_TEST_HOSTLOG", str(log))
     monkeypatch.setenv("PATH", f"{fake}:{os.environ.get('PATH', '')}")
+    monkeypatch.delenv("FAKE_SYSTEMCTL_FAIL", raising=False)
     for var in ("DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR", "DISPLAY", "WAYLAND_DISPLAY"):
         monkeypatch.delenv(var, raising=False)
     home = base / "home"
