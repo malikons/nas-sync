@@ -203,12 +203,14 @@ def test_folder_checks(w):
 
 def test_mount_script(tmp_path):
     fstab = tmp_path / "fstab"; fstab.write_text("UUID=1 / btrfs defaults 0 0"); mp = tmp_path / "my nas"
-    bind = tmp_path / "bin"; bind.mkdir()
+    bind = tmp_path / "bin"; bind.mkdir(); calls = tmp_path / "calls"
     for n in ("systemctl", "mount"):
-        (bind / n).write_text("#!/bin/sh\nexit 0\n"); (bind / n).chmod(0o755)
+        (bind / n).write_text(f"#!/bin/sh\necho {n} \"$@\" >> '{calls}'\nexit 0\n"); (bind / n).chmod(0o755)
     s = c.mount_script("10.0.0.5", "/volume1/my data", str(mp), str(fstab))
-    for _ in range(2):
-        subprocess.run(["bash", "-c", s], check=True, env={"PATH": f"{bind}:{os.environ['PATH']}"})
+    for _ in range(2):      # no rc files and no inherited stdin: ~/.bashrc must not reorder PATH
+        subprocess.run(["bash", "--norc", "--noprofile", "-c", s], check=True, stdin=subprocess.DEVNULL,
+                       env={"PATH": f"{bind}:{os.environ['PATH']}", "HOME": str(tmp_path)})
+    assert calls.read_text().splitlines() == ["systemctl daemon-reload", f"mount {mp}"] * 2
     txt = fstab.read_text(); print(txt)
     assert txt.count("10.0.0.5:/volume1/my\\040data") == 1 and txt.startswith("UUID=1 / btrfs defaults 0 0\n")
     for bad in (("a;b", "/x", "/m"), ("h", "x", "/m"), ("h", "/x$(id)", "/m"), ("h", "/x", "/m'\n")):

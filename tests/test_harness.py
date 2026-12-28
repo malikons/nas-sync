@@ -53,3 +53,24 @@ def test_guard_blocks(event, args, host_guard):
 def test_guard_allows_temp_and_reads(tmp_path):
     sys.audit("open", str(tmp_path / "x"), "w", 0)
     sys.audit("open", REAL_HOME + "/.bashrc", "r", 0)
+
+
+@pytest.mark.parametrize("argv,env", [
+    (["bash", "-c", "systemctl daemon-reload"], None),         # bash may read ~/.bashrc, which can reorder PATH
+    (["/usr/bin/bash", "--norc", "-c", "true"], None),
+    (["sh", "-c", "systemctl daemon-reload"], {"PATH": "/usr/bin"}),
+    (["bash", "--norc", "--noprofile", "-c", "mount /x"], {"PATH": "/usr/bin"}),
+    (["env", "systemctl", "stop", "x"], {"PATH": "/usr/bin"}),
+])
+def test_guard_blocks_shells_that_could_reach_host_tools(argv, env, host_guard):
+    with pytest.raises(PermissionError):
+        sys.audit("subprocess.Popen", argv[0], argv, None, env)
+    host_guard.violations.clear()
+
+
+def test_guard_allows_shell_with_fake_tools(host_guard):
+    sys.audit("subprocess.Popen", "sh", ["sh", "-c", "systemctl daemon-reload"], None, None)
+
+
+def test_guard_allows_clean_bash(host_guard):
+    sys.audit("subprocess.Popen", "bash", ["bash", "--norc", "--noprofile", "-c", "true"], None, {"PATH": "/x", "HOME": "/tmp/h"})

@@ -8,7 +8,7 @@
   host tool or name one of those places. A refusal raises PermissionError where it happens and
   also fails the test, so a refusal swallowed in a worker thread is still reported.
 """
-import os, pwd, shutil, stat, sys
+import os, pwd, re, shutil, stat, sys
 from pathlib import Path
 import pytest
 
@@ -16,6 +16,7 @@ REAL_HOME = pwd.getpwuid(os.getuid()).pw_dir.rstrip("/")
 SOURCE = str(Path(__file__).resolve().parents[1])
 FORBIDDEN = ("/mnt/nas",)
 HOST_TOOLS = ("systemctl", "notify-send", "sudo", "loginctl", "mount", "umount", "showmount")
+SHELLS = ("bash", "sh", "dash", "zsh", "ksh")
 # event: ((index of a path argument, index of its dir_fd argument or None), ...)
 WRITE_EVENTS = {"os.rename": ((0, 2), (1, 3)), "os.remove": ((0, 1),), "os.rmdir": ((0, 1),),
                 "os.mkdir": ((0, 2),), "shutil.rmtree": ((0, 1),), "os.utime": ((0, 3),),
@@ -29,6 +30,7 @@ WRITE_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND
 class Guard:
     active = False
     fake_bin = ""
+    basetemp = ""       # host tools may only run from inside the test run's temporary folders
     violations: list = []
 
 
@@ -98,11 +100,24 @@ def _hook(event, args):
         if cwd and _forbidden(_norm(cwd), False):
             _refuse(event, args)
         if texts:
+            path = (env or os.environ).get("PATH", "")
             name = os.path.basename(texts[0])
+            tools = []
             if name in HOST_TOOLS:
-                path = (env or os.environ).get("PATH", "")
-                found = shutil.which(texts[0], path=path)
-                if not found or not found.startswith(Guard.fake_bin + "/"):
+                tools.append(texts[0])
+            elif name == "env":         # env [-opts] [VAR=x ...] tool ...
+                rest = [t for t in texts[1:] if not t.startswith("-") and "=" not in t]
+                tools += rest[:1]
+            elif name in SHELLS:
+                # bash reads ~/.bashrc when it thinks a remote shell started it (stdin on a socket),
+                # and that can put real tool folders first on PATH: allow only bash without rc files
+                if name == "bash" and not {"--norc", "--noprofile"} <= set(texts[1:]):
+                    _refuse(event, args)
+                words = set(re.findall(r"[\w.-]+", " ".join(texts[1:])))
+                tools += [t for t in HOST_TOOLS if t in words]
+            for tool in tools:
+                found = shutil.which(tool, path=path) if "/" not in tool else tool
+                if not found or not _inside(os.path.realpath(found), Guard.basetemp):
                     _refuse(event, args)
 
 
@@ -143,6 +158,7 @@ def host_guard(tmp_path_factory, monkeypatch):
     monkeypatch.setenv("XDG_CONFIG_HOME", str(home / ".config"))
     monkeypatch.setenv("XDG_DATA_HOME", str(home / ".local/share"))
     Guard.fake_bin, Guard.active = str(fake), True
+    Guard.basetemp = os.path.realpath(tmp_path_factory.getbasetemp())
     Guard.violations.clear()
     host = Host(log)
     try:
