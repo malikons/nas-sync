@@ -47,9 +47,9 @@ _held_guard = threading.Lock()
 
 
 @contextmanager
-def pair_lock(pair: Pair, reentrant: bool = True):
+def pair_lock(pair: Pair, reentrant: bool = True, wait: float = 0):
     """One sync or change of a pair at a time, across processes and threads. The thread that holds it
-    may take it again if reentrant. Raises Busy if anything else holds it."""
+    may take it again if reentrant. Raises Busy if anything else still holds it after `wait` seconds."""
     key, me = str(pair.dir), threading.get_ident()
     with _held_guard:
         mine = _held.get(key)
@@ -66,11 +66,16 @@ def pair_lock(pair: Pair, reentrant: bool = True):
         return
     pair.dir.mkdir(parents=True, exist_ok=True)
     f = open(pair.dir / "lock", "a")
-    try:
-        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        f.close()
-        raise Busy("This folder is busy: a sync or another change is running. Try again when it has finished.")
+    end = time.monotonic() + wait
+    while True:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except OSError:
+            if time.monotonic() >= end:
+                f.close()
+                raise Busy("This folder is busy: a sync or another change is running. Try again when it has finished.")
+            time.sleep(0.5)
     with _held_guard:
         _held[key] = [me, 1]
     try:
@@ -1098,12 +1103,14 @@ class _Stopped(Exception):
 
 
 def run(pair: Pair, approve: str | None = None, preview: bool = False, full: bool = False,
-        manual: bool = False) -> dict:
+        manual: bool = False, wait: float = 0, request: str | None = None) -> dict:
     """One sync. Never raises for expected problems: the outcome is in the returned state.
 
     approve: the id of a stored list of deletions (see save_approval). Deletions that need approval
-    go ahead only if every one of them is in that list."""
-    lock = pair_lock(pair, reentrant=False)     # never sync in the middle of a change
+    go ahead only if every one of them is in that list.
+    wait: how long to wait for a sync or change that is running, instead of returning "busy".
+    request: the id start_run gave this run; it is recorded in the state once the sync really starts."""
+    lock = pair_lock(pair, reentrant=False, wait=wait)     # never sync in the middle of a change
     try:
         lock.__enter__()
     except Busy:
@@ -1112,12 +1119,12 @@ def run(pair: Pair, approve: str | None = None, preview: bool = False, full: boo
         return {**read_state(pair), "status": "error",
                 "message": f"nas-sync can't use its data folder {pair.dir} ({e.strerror}). Nothing was changed."}
     try:
-        return _run(pair, approve, preview, full, manual)
+        return _run(pair, approve, preview, full, manual, request)
     finally:
         lock.__exit__(None, None, None)
 
 
-def _run(pair: Pair, approve: str | None, preview: bool, full: bool, manual: bool) -> dict:
+def _run(pair: Pair, approve: str | None, preview: bool, full: bool, manual: bool, request: str | None = None) -> dict:
     before = read_state(pair)
     new_pairing = before.get("generation", "") != pair.generation
     started = time.time()
@@ -1148,7 +1155,9 @@ def _run(pair: Pair, approve: str | None, preview: bool, full: bool, manual: boo
             before = write_state(pair, generation=pair.generation, pending=[], pending_sides=[], pending_count=0,
                                  pending_id=None, preview=None, kept=[], kept_count=0, stuck=[], stuck_count=0,
                                  failed=[], failed_count=0)
-        write_state(pair, phase="Checking the NAS", progress=None, pid=os.getpid(), started=started)
+        seen = [*before.get("requests", []), request][-20:] if request else before.get("requests", [])
+        before = write_state(pair, phase="Checking the NAS", progress=None, pid=os.getpid(), started=started,
+                             requests=seen)
         approved = load_approval(pair, approve) if approve else set()
         if not version_ok(unison_version()):
             return finish("error", "Unison 2.52 or newer is missing. Install it with: " + install_hint())
@@ -1361,11 +1370,52 @@ def _run(pair: Pair, approve: str | None, preview: bool, full: bool, manual: boo
                     p.kill()
 
 
-def start_run(pair: Pair, *flags: str) -> None:
-    """Start a sync that carries on if the window is closed."""
+MANUAL_WAIT = 12 * 3600       # a requested sync waits this long for one that is running, like the timer's limit
+_requests: dict[str, tuple[Pair, subprocess.Popen, Path]] = {}
+_requests_guard = threading.Lock()
+
+
+def start_run(pair: Pair, *flags: str) -> str:
+    """Start a sync that carries on if the window is closed. It waits for a sync that is running instead of
+    being dropped. Returns its request id; failed_requests() reports it if it ends without starting."""
+    req = uuid.uuid4().hex[:12]
+    logs = pair.dir / "starts"
+    logs.mkdir(parents=True, exist_ok=True)
+    for old in logs.glob("*.log"):              # left by a window closed before its syncs ended
+        try:
+            if time.time() - old.stat().st_mtime > 86400:
+                old.unlink()
+        except OSError:
+            pass
+    log = logs / f"{req}.log"
     env = {**os.environ, **run_env()}
-    subprocess.Popen([*self_command(), "run", pair.id, "--manual", *flags], stdin=subprocess.DEVNULL,
-                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True, env=env)
+    with open(log, "w") as err:
+        proc = subprocess.Popen([*self_command(), "run", pair.id, "--manual", "--request", req, *flags],
+                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=err,
+                                start_new_session=True, env=env)
+    with _requests_guard:
+        _requests[req] = (pair, proc, log)
+    return req
+
+
+def failed_requests() -> list[tuple[Pair, str]]:
+    """Syncs started here whose process ended without the sync starting, each with the reason, once."""
+    out = []
+    with _requests_guard:
+        done = [(req, *v) for req, v in _requests.items() if v[1].poll() is not None]
+        for req, *_ in done:
+            del _requests[req]
+    for req, pair, proc, log in done:
+        try:
+            lines = [x.strip() for x in log.read_text(errors="replace").splitlines() if x.strip()]
+            log.unlink()
+        except OSError:
+            lines = []
+        if req in read_state(pair).get("requests", []):
+            continue        # it ran: its outcome is in the state
+        why = lines[-1] if lines else f"it ended with exit code {proc.returncode}"
+        out.append((pair, f"The sync of “{pair.name}” didn't start: {why}"))
+    return out
 
 
 def stop_run(pair: Pair) -> None:

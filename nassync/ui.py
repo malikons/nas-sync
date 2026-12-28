@@ -1606,3 +1606,9 @@ class NasSync(App):
         if pairs:
             core.install_self()
         self.push_screen(Dashboard() if pairs else Wizard(first=True))
+        self.set_interval(2, self.check_requests)
+
+    def check_requests(self) -> None:
+        """Say so when a sync this window started ended without starting, whatever screen is shown."""
+        for _pair, why in core.failed_requests():
+            self.notify(why, severity="error", timeout=15, markup=False)

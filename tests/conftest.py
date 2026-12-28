@@ -195,4 +195,7 @@ def host_guard(tmp_path_factory, monkeypatch):
         yield host
     finally:
         Guard.active = False
+        core = sys.modules.get("nassync.core")
+        if core is not None:
+            core._requests.clear()       # syncs one test started are not another test's business
     assert not Guard.violations, f"touched the real system: {Guard.violations}"

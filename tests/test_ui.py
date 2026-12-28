@@ -382,3 +382,17 @@ async def test_wizard_back_is_ignored_while_saving(home, monkeypatch):
         assert isinstance(app.screen, ui.Wizard) and app.screen.step == "review"
         await until(pilot, lambda: isinstance(app.screen, ui.Dashboard), "dashboard")
         assert [x.name for x in c.load_pairs()] == ["Workshop"]
+
+
+@pytest.mark.asyncio
+async def test_a_sync_that_never_started_is_reported_on_any_screen(home, monkeypatch):
+    h, nas = home; p = one_pair(h, nas)
+    seen, pending = [], [(p, "The sync of “Docs” didn't start: boom")]
+    monkeypatch.setattr(c, "failed_requests", lambda: [pending.pop()] if pending else [])
+    app = ui.NasSync()
+    async with app.run_test(size=(110, 36)) as pilot:
+        monkeypatch.setattr(app, "notify", lambda text, **k: seen.append(text))
+        await until(pilot, lambda: isinstance(app.screen, ui.Dashboard), "dashboard")
+        await pilot.press("l")
+        await until(pilot, lambda: any("didn't start: boom" in t for t in seen), "reported")
+        await pilot.pause(2.5); assert len([t for t in seen if "boom" in t]) == 1

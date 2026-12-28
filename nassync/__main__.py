@@ -18,6 +18,7 @@ def main() -> int:
     r.add_argument("--full", action="store_true", help="compare file contents, not just dates (slow)")
     r.add_argument("--manual", action="store_true", help=argparse.SUPPRESS)
     r.add_argument("--timer", action="store_true", help=argparse.SUPPRESS)
+    r.add_argument("--request", help=argparse.SUPPRESS)
     sub.add_parser("status", help="show every folder's state")
     sub.add_parser("doctor", help="check that everything works")
     sub.add_parser("uninstall", help="remove the timers and the app, and keep all files")
@@ -28,7 +29,9 @@ def main() -> int:
             if a.timer and pair.paused:
                 print("paused: automatic syncs of this folder are off")
                 return 0
-            st = core.run(pair, a.approve, a.preview, a.full, a.manual)
+            # Asked for by a person: wait for a sync that is running rather than drop the request
+            st = core.run(pair, a.approve, a.preview, a.full, a.manual,
+                          wait=core.MANUAL_WAIT if a.manual else 0, request=a.request)
             if st.get("busy"):
                 print("A sync of this folder is already running.")
                 return 0

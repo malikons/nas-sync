@@ -155,3 +155,44 @@ def test_removing_a_set_up_timer_still_reports_failures(p, monkeypatch):
     c.apply_schedule(p)
     monkeypatch.setenv("FAKE_SYSTEMCTL_FAIL", "disable")
     assert "wasn't removed cleanly" in c.remove_schedule(p)
+
+
+def wait_for(cond, t=20):
+    end = time.time() + t
+    while time.time() < end:
+        got = cond()
+        if got:
+            return got
+        time.sleep(0.1)
+    raise AssertionError("timed out")
+
+
+def test_a_request_that_never_starts_is_reported(p):
+    ghost = c.Pair(id="ghost", name="Ghost", local=p.local, remote=p.remote)       # not in the settings
+    req = c.start_run(ghost)
+    assert req
+    got = wait_for(c.failed_requests)
+    assert [(x.id, "isn't set up" in why or "No folder" in why or "ghost" in why) for x, why in got] == [("ghost", True)], got
+    assert c.failed_requests() == []                                                # reported once
+
+
+def test_a_request_that_ran_is_not_reported(p):
+    Path(p.local).mkdir(); Path(p.remote).mkdir(); c.connect(p); c.save_pairs([p])
+    req = c.start_run(p)
+    wait_for(lambda: c._requests[req][1].poll() is not None)
+    assert req in c.read_state(p).get("requests", [])
+    assert c.failed_requests() == []
+
+
+def test_a_manual_run_waits_for_the_running_one(p):
+    import threading
+    Path(p.local).mkdir(); Path(p.remote).mkdir(); c.connect(p); c.save_pairs([p])
+    held = threading.Event()
+
+    def other():
+        with c.pair_lock(p):
+            held.set(); time.sleep(1.5)
+    t = threading.Thread(target=other); t.start(); held.wait()
+    st = c.run(p, manual=True, wait=10, request="abc")
+    t.join()
+    assert not st.get("busy") and st["status"] == "ok" and "abc" in st["requests"]
