@@ -78,7 +78,8 @@ class Fresh:
     def later(self, group: str, n: int, fn, *args) -> None:
         """From a worker thread: run fn(*args) on the UI thread, unless something newer was asked for."""
         def run() -> None:
-            if self.is_mounted and getattr(self, "_tickets", {}).get(group) == n:
+            # In the stack, not just mounted: Textual keeps is_mounted True on a screen that was closed
+            if self in self.app.screen_stack and getattr(self, "_tickets", {}).get(group) == n:
                 try:
                     fn(*args)
                 except NoMatches:       # the screen is closing and its widgets are already gone

@@ -284,3 +284,22 @@ async def test_copy_unmarks_files_that_were_already_here(home, monkeypatch):
         await pilot.press("c")
         await until(pilot, lambda: (h / "Docs" / "c.txt").exists(), "copied"); await pilot.pause(0.5)
         assert app.screen.query_one("#files").marked == set() and (h / "Docs" / "a.txt").read_text() == "mine"
+
+
+@pytest.mark.asyncio
+async def test_a_closed_screen_never_acts_on_a_late_result(home):
+    import contextvars, threading
+    h, nas = home; p = one_pair(h, nas)
+    app = ui.NasSync(); ran = []
+    async with app.run_test(size=(110, 36)) as pilot:
+        await until(pilot, lambda: mounted(app.screen, ui.Dashboard), "dashboard")
+        await pilot.press("u"); await until(pilot, lambda: mounted(app.screen, ui.Recover), "recover")
+        scr = app.screen; n = scr.ticket("probe")
+        await pilot.press("escape"); await until(pilot, lambda: mounted(app.screen, ui.Dashboard), "back")
+        ctx = contextvars.copy_context()                            # as a Textual worker runs: the app is known
+        t = threading.Thread(target=ctx.run, args=(scr.later, "probe", n, lambda: ran.append(1))); t.start()
+        await until(pilot, lambda: not t.is_alive(), "delivered")   # the event loop must keep running meanwhile
+        live = app.screen; m = live.ticket("probe")
+        t = threading.Thread(target=live.later, args=("probe", m, lambda: ran.append(2))); t.start()
+        await until(pilot, lambda: not t.is_alive(), "delivered")
+        assert ran == [2]          # the open screen gets its result; nothing runs for one that is gone
