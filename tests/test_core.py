@@ -890,3 +890,32 @@ def test_failed_list_is_short_with_full_count(w):
 
 def test_old_state_without_counts_still_counts():
     assert c.count_of({"kept": ["a", "b"]}, "kept") == 2 and c.count_of({}, "kept") == 0
+
+
+def test_paths_through_links_never_leave_the_folder(w):
+    a, *_ = three(w); w.use("a"); p = w.pairs["a"]
+    out = w.tmp / "outside"; put(out / "f.txt", "outside file"); put(out / "s.txt", "outside s")
+    put(out / "one (conflict_on_x).txt", "x")
+    os.symlink(out, a / "lnk"); os.symlink(out, w.nas / "lnk")          # links inside both folders
+    put(Path(p.backups) / "lnk/.bak.1.s.txt", "old")
+    aid = c.approve_paths(p, "local", ["lnk/f.txt"])
+    before = snapshot(out)
+    ops = {
+        "bring_back": lambda: c.bring_back(p, "lnk/new.txt"),
+        "delete_everywhere": lambda: c.delete_everywhere(p, ["lnk/f.txt"]),
+        "rename_everywhere": lambda: c.rename_everywhere(p, "lnk/f.txt", "g.txt"),
+        "recover_pending": lambda: c.recover_pending(p, aid),
+        "restore_backup": lambda: c.restore_backup(p, "lnk/.bak.1.s.txt", "lnk/s.txt"),
+        "settle_conflict": lambda: c.settle_conflict(p, {"path": "lnk/one (conflict_on_x).txt", "orig": "lnk/one.txt"}, True),
+        "list_dir": lambda: c.list_dir(p, "lnk"),
+    }
+    for name, op in ops.items():
+        with pytest.raises(c.SyncError, match="link"):
+            op()
+    assert snapshot(out) == before
+
+
+def test_a_link_itself_can_still_be_handled(w):
+    a, *_ = three(w); w.use("a"); p = w.pairs["a"]
+    os.symlink("one.txt", w.nas / "alias")
+    assert c.delete_everywhere(p, ["alias"]) == 1 and (w.nas / "one.txt").exists()

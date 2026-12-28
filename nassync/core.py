@@ -1326,9 +1326,17 @@ def stop_run(pair: Pair) -> None:
 
 # ---------------------------------------------------------------- files on the NAS
 def _safe(root: str, rel: str) -> Path:
+    """root/rel, if it stays inside root: no absolute path, no "..", and no folder on the way that is a
+    link (a link could lead anywhere). The last part may be a link: it is then handled as the link itself."""
     p = Path(root, rel)
     if rel in ("", ".") or os.path.isabs(rel) or ".." in Path(rel).parts:
         raise SyncError("That path isn't inside the synced folder.")
+    cur = root
+    for part in Path(rel).parts[:-1]:
+        cur = os.path.join(cur, part)
+        if os.path.islink(cur):
+            raise SyncError(f"“{rel}” goes through a link ({os.path.relpath(cur, root)}), which could lead outside "
+                            "the synced folder. Nothing was changed.")
     return p
 
 
@@ -1355,6 +1363,8 @@ def need_both(pair: Pair) -> None:
 def list_dir(pair: Pair, rel: str) -> list[dict]:
     need_nas(pair)
     base = _safe(pair.remote, rel) if rel else Path(pair.remote)
+    if rel and base.is_symlink():
+        raise SyncError(f"“{rel}” is a link, which could lead outside the synced folder, so it isn't opened.")
     out = []
     with os.scandir(base) as it:
         for e in it:
@@ -1557,6 +1567,8 @@ def _prune(path: Path, stop: Path) -> None:
 def restore_trash(pair: Pair, batch: str, rel: str) -> None:
     need_both(pair)
     root = Path(pair.remote, TRASH)
+    if root.is_symlink():
+        raise SyncError("The NAS trash is a link, which could lead outside the synced folder. Nothing was changed.")
     src = _safe(str(_safe(str(root), batch)), rel)
     dst = _safe(pair.remote, rel)
     if os.path.lexists(dst):
