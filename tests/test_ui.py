@@ -9,6 +9,11 @@ from nassync import core as c, ui
 SHOTS = os.environ.get("SHOTS")
 
 
+def mounted(screen, kind):
+    """The screen is of this kind and fully mounted: isinstance alone is true while it is still mounting."""
+    return isinstance(screen, kind) and screen.is_mounted
+
+
 async def until(pilot, ok, what, t=15):
     end = time.time() + t
     while time.time() < end:
@@ -91,9 +96,10 @@ async def test_everything(home, size):
         await pilot.press("h"); await until(pilot, lambda: "Writable" in str(s().query_one("#rows", Static).render()), "health"); snap(app, tag + "15-health"); await pilot.press("escape"); await pilot.pause(0.3)
         await pilot.press("e"); await pilot.pause(0.4); snap(app, tag + "16-settings"); s().query_one("#name", Input).value = "Shop"; await click(pilot, "#save")
         await until(pilot, lambda: isinstance(s(), ui.Dashboard) and c.load_pairs()[0].name == "Shop", "save")
-        await pilot.press("p"); await until(pilot, lambda: c.load_pairs()[0].paused, "pause"); await pilot.press("a"); await until(pilot, lambda: isinstance(s(), ui.Wizard), "add")
+        await pilot.press("p"); await until(pilot, lambda: c.load_pairs()[0].paused, "pause"); await pilot.press("a"); await until(pilot, lambda: mounted(s(), ui.Wizard), "add")
         await click(pilot, "#back"); await until(pilot, lambda: isinstance(s(), ui.Dashboard), "back"); await pilot.press("e"); await pilot.pause(0.3)
-        await click(pilot, "#remove"); await click(pilot, "#yes"); await until(pilot, lambda: isinstance(s(), ui.Wizard) and not c.load_pairs(), "removed"); assert (h / "Sync/part-1.stl").exists()
+        await click(pilot, "#remove"); await click(pilot, "#yes"); await until(pilot, lambda: mounted(s(), ui.Wizard) and not c.load_pairs(), "removed"); assert (h / "Sync/part-1.stl").exists()
+        await pilot.pause(0.3)          # let the new screen settle before the app closes
 
 
 @pytest.mark.asyncio
@@ -290,3 +296,89 @@ async def test_timer_write_failure_after_saving_settings_is_a_warning(home, monk
         await pilot.press("ctrl+s")
         await until(pilot, lambda: isinstance(app.screen, ui.Dashboard), "back on the dashboard")
         assert app.is_running and any("Permission denied" in t for t in seen), seen
+
+
+def slow(monkeypatch, name, when, secs=1.0):
+    """Make core.<name> slow for calls where when(*args) is true."""
+    real = getattr(c, name)
+
+    def f(*a, **k):
+        if when(*a):
+            time.sleep(secs)
+        return real(*a, **k)
+    monkeypatch.setattr(c, name, f)
+
+
+@pytest.mark.asyncio
+async def test_browse_shows_the_folder_asked_for_last(home, monkeypatch):
+    h, nas = home; p = one_pair(h, nas)
+    for d in ("slow", "fast"): (nas / "Docs" / d).mkdir(); (nas / "Docs" / d / f"in-{d}.txt").write_text("x")
+    slow(monkeypatch, "list_dir", lambda pair, rel: rel == "slow")
+    app = ui.NasSync()
+    async with app.run_test(size=(110, 36)) as pilot:
+        await until(pilot, lambda: isinstance(app.screen, ui.Dashboard), "dashboard")
+        await pilot.press("b"); await until(pilot, lambda: isinstance(app.screen, ui.Browse) and app.screen.query_one("#files").items, "browse")
+        b = app.screen; b.rel = "slow"; b.load(); await pilot.pause(0.1); b.rel = "fast"; b.load()
+        await pilot.pause(1.6)
+        assert b.rel == "fast" and [i["name"] for i in b.query_one("#files").items] == ["in-fast.txt"]
+
+
+@pytest.mark.asyncio
+async def test_leaving_a_screen_while_it_loads_is_fine(home, monkeypatch):
+    h, nas = home; p = one_pair(h, nas)
+    for name, key in (("health", "h"), ("list_trash", "u"), ("list_dir", "b")):
+        slow(monkeypatch, name, lambda *a: True, 0.6)
+    app = ui.NasSync()
+    async with app.run_test(size=(110, 36)) as pilot:
+        await until(pilot, lambda: isinstance(app.screen, ui.Dashboard), "dashboard")
+        for key in ("h", "u", "b"):
+            await pilot.press(key); await pilot.pause(0.2); await pilot.press("escape")
+            await until(pilot, lambda: isinstance(app.screen, ui.Dashboard), "back")
+        await pilot.pause(1.0)
+        assert app.is_running and isinstance(app.screen, ui.Dashboard)
+
+
+@pytest.mark.asyncio
+async def test_exports_belong_to_the_server_they_came_from(home, monkeypatch):
+    h, nas = home
+    monkeypatch.setattr(c, "list_exports", lambda s: (time.sleep(1.0), ["/slow-share"])[1] if s == "slow" else ["/fast-share"])
+    app = ui.NasSync()
+    async with app.run_test(size=(110, 36)) as pilot:
+        s = lambda: app.screen
+        await until(pilot, lambda: not s().query_one("#next").disabled, "checks"); await click(pilot, "#next")
+        s().query_one("#want-mount", Checkbox).value = True; await pilot.pause()
+        s().query_one("#server", Input).value = "slow"; await click(pilot, "#exports-btn")
+        s().query_one("#server", Input).value = "fast"; s()._look(); await pilot.pause(1.4)
+        assert s().query_one("#export").value == "/fast-share"
+        s().query_one("#server", Input).value = "other"; await pilot.pause()
+        seen = []; monkeypatch.setattr(s(), "notify", lambda text, **k: seen.append(text))
+        await click(pilot, "#mount-btn")
+        assert not isinstance(app.screen, ui.Ask) and any("other" in t for t in seen), seen
+
+
+@pytest.mark.asyncio
+async def test_settings_saved_twice_or_left_while_saving(home, monkeypatch):
+    h, nas = home; p = one_pair(h, nas)
+    slow(monkeypatch, "apply_schedule", lambda *a: True, 0.8)
+    app = ui.NasSync()
+    async with app.run_test(size=(110, 36)) as pilot:
+        await until(pilot, lambda: isinstance(app.screen, ui.Dashboard), "dashboard")
+        await pilot.press("e"); await until(pilot, lambda: isinstance(app.screen, ui.Settings), "settings")
+        await pilot.press("ctrl+s"); await pilot.press("ctrl+s"); await pilot.pause(2.0)
+        assert app.is_running and isinstance(app.screen, ui.Dashboard)
+        await pilot.press("e"); await until(pilot, lambda: isinstance(app.screen, ui.Settings), "settings again")
+        await pilot.press("ctrl+s"); await pilot.press("escape"); await pilot.pause(1.2)
+        assert app.is_running and isinstance(app.screen, ui.Dashboard)
+
+
+@pytest.mark.asyncio
+async def test_wizard_back_is_ignored_while_saving(home, monkeypatch):
+    h, nas = home; (h / "Sync").mkdir()
+    slow(monkeypatch, "add_pair", lambda *a: True, 1.0)
+    app = ui.NasSync()
+    async with app.run_test(size=(110, 36)) as pilot:
+        await run_wizard(pilot, app, nas)
+        await pilot.pause(0.1); await click(pilot, "#back")
+        assert isinstance(app.screen, ui.Wizard) and app.screen.step == "review"
+        await until(pilot, lambda: isinstance(app.screen, ui.Dashboard), "dashboard")
+        assert [x.name for x in c.load_pairs()] == ["Workshop"]

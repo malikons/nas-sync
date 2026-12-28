@@ -65,6 +65,23 @@ def show(path: str) -> str:
 
 
 # ------------------------------------------------------------------ dialogs
+class Fresh:
+    """For screens with background work: a result is used only if it is still the latest one asked for
+    and the screen is still open, and widgets are touched only on the UI thread."""
+
+    def ticket(self, group: str) -> int:
+        self._tickets = getattr(self, "_tickets", {})
+        self._tickets[group] = self._tickets.get(group, 0) + 1
+        return self._tickets[group]
+
+    def later(self, group: str, n: int, fn, *args) -> None:
+        """From a worker thread: run fn(*args) on the UI thread, unless something newer was asked for."""
+        def run() -> None:
+            if self.is_mounted and getattr(self, "_tickets", {}).get(group) == n:
+                fn(*args)
+        self.app.call_from_thread(run)
+
+
 class Ask(ModalScreen[bool]):
     BINDINGS = [Binding("escape", "no", "Cancel")]
 
@@ -152,7 +169,7 @@ class PickTable(DataTable):
         return [self.items[self.cursor_row]] if self.items and 0 <= self.cursor_row < len(self.items) else []
 
 
-class Sub(Screen):
+class Sub(Fresh, Screen):
     """Shared behaviour of the screens that open from the dashboard."""
     BINDINGS = [Binding("escape", "back", "Back")]
     heading = ""
@@ -244,7 +261,7 @@ def copied_text(results: list[dict]) -> str:
 
 
 # ------------------------------------------------------------------ setup wizard
-class Wizard(Screen):
+class Wizard(Fresh, Screen):
     BINDINGS = [Binding("escape", "back", "Back")]
     STEPS = ["check", "nas", "folders", "rules", "review"]
     TITLES = {"check": "Check this computer", "nas": "Find your NAS", "folders": "Choose the folders",
@@ -258,6 +275,8 @@ class Wizard(Screen):
         self.ready = False
         self.mount_root = ""
         self.draft: Pair | None = None
+        self.saving = False
+        self.exports_from: str | None = None
 
     def compose(self) -> ComposeResult:
         yield Static(id="wizbar", classes="titlebar")
@@ -361,10 +380,10 @@ class Wizard(Screen):
     @on(Button.Pressed, "#recheck")
     def check(self) -> None:
         self.query_one("#checks", Static).update("Checking…")
-        self._check()
+        self._check(self.ticket("check"))
 
     @work(thread=True, exclusive=True, group="check")
-    def _check(self) -> None:
+    def _check(self, n: int) -> None:
         v, sched = core.unison_version(), core.scheduler_ok()
         t = Text()
 
@@ -393,7 +412,7 @@ class Wizard(Screen):
                 self.query_one("#next", Button).disabled = not ready
                 if ready:
                     self.query_one("#next").focus()
-        self.app.call_from_thread(done)
+        self.later("check", n, done)
 
     # step 2
     def list_mounts(self) -> None:
@@ -432,10 +451,10 @@ class Wizard(Screen):
     @on(Input.Submitted, "#server")
     def _look(self) -> None:
         self.query_one("#exports-btn", Button).disabled = True
-        self._exports(self.query_one("#server", Input).value.strip())
+        self._exports(self.query_one("#server", Input).value.strip(), self.ticket("exports"))
 
     @work(thread=True, exclusive=True, group="exports")
-    def _exports(self, server: str) -> None:
+    def _exports(self, server: str, n: int) -> None:
         found, err = [], ""
         try:
             found = core.list_exports(server)
@@ -445,6 +464,7 @@ class Wizard(Screen):
 
         def done() -> None:
             self.query_one("#exports-btn", Button).disabled = False
+            self.exports_from = server if found else None       # the shares listed belong to this server
             sel = self.query_one("#export", Select)
             sel.set_options([(x, x) for x in found])
             if found:
@@ -452,16 +472,19 @@ class Wizard(Screen):
                 self.notify(f"Found {plural(len(found), 'share')}.")
             else:
                 self.notify(err, severity="error", timeout=12, markup=False)
-        self.app.call_from_thread(done)
+        self.later("exports", n, done)
 
     @on(Button.Pressed, "#mount-btn")
     def _mount(self) -> None:
         sel = self.query_one("#export", Select).value
+        server = self.query_one("#server", Input).value.strip()
         try:
             if not isinstance(sel, str):
                 raise SyncError("Look for shares first, then choose one.")
+            if server != self.exports_from:
+                raise SyncError(f"The shares listed are from {self.exports_from}. Look for shares on {server} first.")
             mp = core.clean_path(self.query_one("#mountpoint", Input).value)
-            script = core.mount_script(self.query_one("#server", Input).value.strip(), sel, mp)
+            script = core.mount_script(server, sel, mp)
         except SyncError as e:
             self.notify(str(e), severity="error", markup=False)
             return
@@ -554,14 +577,15 @@ class Wizard(Screen):
         self.query_one("#compare", Static).update(Text("Comparing the two folders. This can take a while over a slow link…", DIM))
         self.query_one("#review-err", Static).update("")
         self.query_one("#next").focus()
-        self._compare(d)
+        self._compare(d, self.ticket("compare"))
 
     @work(thread=True, exclusive=True, group="compare")
-    def _compare(self, d: Pair) -> None:
+    def _compare(self, d: Pair, n: int) -> None:
+        show_ = lambda t: self.later("compare", n, lambda: self.query_one("#compare", Static).update(t))
         try:
             c = core.compare(d.local, d.remote, d.ignore)
         except OSError as e:
-            self.app.call_from_thread(self.query_one("#compare", Static).update, Text(f"Couldn't compare: {e.strerror}", WARN))
+            show_(Text(f"Couldn't compare: {e.strerror}", WARN))
             return
         t = Text("The first sync will:\n", "bold")
         t.append(f"  ↑ copy {plural(c['up'], 'file')} to the NAS ({size_text(c['up_bytes'])})\n")
@@ -571,7 +595,7 @@ class Wizard(Screen):
         if c["same"]:
             t.append(f"  ✓ leave {plural(c['same'], 'matching file')} as they are\n", OK)
         t.append("  Nothing is deleted.", DIM)
-        self.app.call_from_thread(self.query_one("#compare", Static).update, t)
+        show_(t)
 
     @on(Button.Pressed, "#next")
     def next(self) -> None:
@@ -585,7 +609,11 @@ class Wizard(Screen):
         if s == "rules" and not self.read_rules():
             return
         if s == "review":
+            if self.saving:
+                return
+            self.saving = True
             self.query_one("#next", Button).disabled = True
+            self.query_one("#back", Button).disabled = True
             self._finish(self.draft)
             return
         self.go(self.at + 1)
@@ -600,8 +628,10 @@ class Wizard(Screen):
             d = core.add_pair(d)        # safe to press again after a failure: it resumes, never duplicates
         except (SyncError, OSError) as e:
             def bad() -> None:
-                self.query_one("#review-err", Static).update(Text(str(e)))
+                self.saving = False
+                self.query_one("#review-err", Static).update(Text(error_text(e)))
                 self.query_one("#next", Button).disabled = False
+                self.query_one("#back", Button).disabled = False
             self.app.call_from_thread(bad)
             return
         # From here the folder is saved: problems are warnings with a way to fix them, not a failed setup
@@ -623,6 +653,9 @@ class Wizard(Screen):
 
     @on(Button.Pressed, "#back")
     def action_back(self) -> None:
+        if self.saving:         # the folder is being saved: going back now would leave it half set up
+            self.notify("Setting up. One moment…")
+            return
         if self.at:
             self.go(self.at - 1)
         elif self.first:
@@ -651,7 +684,7 @@ def read_rules(screen: Screen, p: Pair) -> None:
 
 
 # ------------------------------------------------------------------ dashboard
-class Dashboard(Screen):
+class Dashboard(Fresh, Screen):
     BINDINGS = [Binding("s", "sync", "Sync"), Binding("b", "browse", "Browse"), Binding("r", "review", "Review"),
                 Binding("u", "recover", "Recover"), Binding("l", "activity", "Log"),
                 Binding("e", "settings", "Edit"), Binding("p", "pause", "Pause"), Binding("a", "add", "Add"),
@@ -742,14 +775,17 @@ class Dashboard(Screen):
         if self.current:
             self.draw_detail(self.current, states[self.current.id])
 
-    @work(thread=True, exclusive=True, group="timers")
     def check_timers(self) -> None:
-        got = core.next_syncs(list(self.pairs))
+        self._read_timers(list(self.pairs), self.ticket("timers"))
+
+    @work(thread=True, exclusive=True, group="timers")
+    def _read_timers(self, pairs: list[Pair], n: int) -> None:
+        got = core.next_syncs(pairs)
 
         def done() -> None:
             self.next_at = got
             self.refresh_rows()
-        self.app.call_from_thread(done)
+        self.later("timers", n, done)
 
     @work(thread=True, group="conflicts")
     def count_conflicts(self, p: Pair) -> None:
@@ -835,16 +871,16 @@ class Dashboard(Screen):
         if self.current:
             core.stop_run(self.current)
 
-    @work(thread=True, exclusive=True, group="pause")
     def action_pause(self) -> None:
-        cur = self.current
-        if not cur:
-            return
+        if self.current:                # read the table here, on the UI thread
+            self._pause(self.current.id)
 
+    @work(thread=True, exclusive=True, group="pause")
+    def _pause(self, pair_id: str) -> None:
         def flip(p: Pair, _all) -> None:
             p.paused = not p.paused
         try:
-            p = core.change_pair(cur.id, flip)
+            p = core.change_pair(pair_id, flip)
         except (SyncError, OSError) as e:
             self.app.call_from_thread(self.notify, error_text(e), severity="error", markup=False)
             return
@@ -908,10 +944,10 @@ class Browse(Sub):
 
     def load(self) -> None:
         self.query_one("#crumb", Static).update(Text(f"{show(self.pair.remote)}/{self.rel}   loading…", DIM))
-        self._load(self.rel)
+        self._load(self.rel, self.ticket("load"))
 
     @work(thread=True, exclusive=True, group="load")
-    def _load(self, rel: str) -> None:
+    def _load(self, rel: str, n: int) -> None:
         try:
             items = core.list_dir(self.pair, rel)
         except (SyncError, OSError) as e:
@@ -928,7 +964,7 @@ class Browse(Sub):
             self.query_one("#crumb", Static).update(Text(
                 f"{show(self.pair.remote)}/{rel}   {plural(len(items), 'item')}" + ("" if items else ". Nothing here yet.") + ".  Enter opens a folder, Space marks several.", DIM))
             t.focus()
-        self.app.call_from_thread(done)
+        self.later("load", n, done)
 
     @on(DataTable.RowSelected)
     def action_open(self) -> None:
@@ -1091,10 +1127,10 @@ class Review(Sub):
         for b in ("#bring", "#everywhere"):
             self.query_one(b, Button).disabled = not st.get("kept")
         self.gate()
-        self._conflicts(first, bool(pend), bool(st.get("kept")))
+        self._conflicts(first, bool(pend), bool(st.get("kept")), self.ticket("conflicts"))
 
     @work(thread=True, exclusive=True, group="load")
-    def _conflicts(self, first: bool, pend: bool, kept: bool) -> None:
+    def _conflicts(self, first: bool, pend: bool, kept: bool, n: int) -> None:
         items = core.list_conflicts(self.pair)
 
         def done() -> None:
@@ -1108,7 +1144,7 @@ class Review(Sub):
             if first:
                 tab = "t-delete" if pend else "t-conflicts" if items else "t-kept" if kept else "t-conflicts"
                 self.query_one("#tabs", TabbedContent).active = tab
-        self.app.call_from_thread(done)
+        self.later("conflicts", n, done)
 
     def act(self, text: str, fn, sync: tuple | None = ()) -> None:
         if self.held():
@@ -1205,8 +1241,11 @@ class Recover(Sub):
     def on_mount(self) -> None:
         self.load()
 
-    @work(thread=True, exclusive=True, group="load")
     def load(self) -> None:
+        self._load(self.ticket("load"))
+
+    @work(thread=True, exclusive=True, group="load")
+    def _load(self, n: int) -> None:
         old = core.list_backups(self.pair)
         try:
             trash = core.list_trash(self.pair)
@@ -1224,7 +1263,7 @@ class Recover(Sub):
                 self.query_one(b, Button).disabled = not trash
             self.query_one("#unold", Button).disabled = not old
             self.gate()
-        self.app.call_from_thread(done)
+        self.later("load", n, done)
 
     def act(self, text: str, fn, sync: bool = True) -> None:
         if self.held():
@@ -1324,6 +1363,7 @@ class Activity(Sub):
 class Settings(Sub):
     heading = "Settings"
     BINDINGS = [Binding("ctrl+s", "save", "Save")]
+    saving = False
 
     def compose(self) -> ComposeResult:
         p = self.pair
@@ -1390,14 +1430,25 @@ class Settings(Sub):
         else:
             save()
 
-    @work(thread=True)
     def _apply(self, p: Pair) -> None:
+        if self.saving:
+            return
+        self.saving = True
+        self._apply_worker(p)
+
+    @work(thread=True)
+    def _apply_worker(self, p: Pair) -> None:
         try:
             warn = core.apply_schedule(p)
         except OSError as e:
             warn = f"Saved, but the timer couldn't be updated ({error_text(e)}). Save again to retry."
         self.say(warn or "Saved.")
-        self.app.call_from_thread(self.app.pop_screen)
+
+        def done() -> None:
+            self.saving = False
+            if self.app.screen is self:     # the person may have left already
+                self.app.pop_screen()
+        self.app.call_from_thread(done)
 
     @on(Button.Pressed, "#full")
     def _full(self) -> None:
@@ -1485,16 +1536,16 @@ class Health(Sub):
 
     def action_check(self) -> None:
         self.query_one("#rows", Static).update("Checking…")
-        self._check()
+        self._check(self.ticket("check"))
 
     @work(thread=True, exclusive=True)
-    def _check(self) -> None:
+    def _check(self, n: int) -> None:
         t = Text()
         for level, title, detail in core.health(core.load_pairs()):
             t.append({"ok": "✓ ", "warn": "! ", "bad": "✗ "}[level], {"ok": OK, "warn": WARN, "bad": BAD}[level])
             t.append(title + "\n", "bold")
             t.append(f"  {show(detail)}\n\n", DIM)
-        self.app.call_from_thread(self.query_one("#rows", Static).update, t)
+        self.later("check", n, lambda: self.query_one("#rows", Static).update(t))
 
 
 class NasSync(App):
