@@ -642,14 +642,17 @@ def remove_schedule(pair: Pair) -> str | None:
     """Stop and remove the timer. The unit files are removed even if systemd fails.
     Returns a warning saying what didn't work, or None."""
     problems = []
-    if err := _sd("disable", "--now", f"{unit(pair)}.timer"):
+    files = [units_dir() / f"{unit(pair)}.{ext}" for ext in ("service", "timer")]
+    # Without a user systemd there is no timer to stop; a timer never set up needs no stopping either
+    sd = scheduler_ok() and (any(f.exists() for f in files) or _timer_active(pair))
+    if sd and (err := _sd("disable", "--now", f"{unit(pair)}.timer")):
         problems.append(f"stopping the timer failed ({err})")
-    for ext in ("service", "timer"):
+    for f in files:
         try:
-            (units_dir() / f"{unit(pair)}.{ext}").unlink(missing_ok=True)
+            f.unlink(missing_ok=True)
         except OSError as e:
             problems.append(f"{e.filename} couldn't be removed ({e.strerror})")
-    if err := _sd("daemon-reload"):
+    if sd and (err := _sd("daemon-reload")):
         problems.append(f"systemd didn't reload ({err})")
     if not problems:
         return None

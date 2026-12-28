@@ -224,7 +224,7 @@ def test_units(w, host_guard):
     assert host_guard.calls("systemctl") == [
         "systemctl --user show-environment", "systemctl --user daemon-reload",
         "systemctl --user enable nas-sync-docs.timer", "systemctl --user restart nas-sync-docs.timer",
-        "systemctl --user is-active --quiet nas-sync-docs.timer",
+        "systemctl --user is-active --quiet nas-sync-docs.timer", "systemctl --user show-environment",
         "systemctl --user disable --now nas-sync-docs.timer", "systemctl --user daemon-reload"]
 
 

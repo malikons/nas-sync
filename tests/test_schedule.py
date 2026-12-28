@@ -135,3 +135,23 @@ def test_next_syncs_come_from_systemd(monkeypatch):
                                         ("1w 2d 3h", 788400.0), ("250ms", 0.25), ("1y 1month", 34187400.0)])
 def test_timespans(text, secs):
     assert c._timespan(text) == secs
+
+
+def test_removing_without_user_systemd_is_quiet(p, monkeypatch):
+    c.apply_schedule(p)
+    monkeypatch.setattr(c, "scheduler_ok", lambda: False)
+    monkeypatch.setenv("FAKE_SYSTEMCTL_FAIL", "disable daemon-reload")     # what a missing bus looks like
+    assert c.remove_schedule(p) is None
+    assert not (c.units_dir() / "nas-sync-docs.timer").exists()
+    assert c.uninstall() == []
+
+
+def test_removing_a_timer_that_was_never_set_up_is_quiet(p, monkeypatch):
+    monkeypatch.setenv("FAKE_SYSTEMCTL_FAIL", "disable")                    # "unit file does not exist"
+    assert c.remove_schedule(p) is None
+
+
+def test_removing_a_set_up_timer_still_reports_failures(p, monkeypatch):
+    c.apply_schedule(p)
+    monkeypatch.setenv("FAKE_SYSTEMCTL_FAIL", "disable")
+    assert "wasn't removed cleanly" in c.remove_schedule(p)
