@@ -46,6 +46,9 @@ _held: dict[str, list] = {}        # pair folder -> [thread id, depth] for locks
 _held_guard = threading.Lock()
 
 
+LOCK_GRACE = 0.3        # seconds a lock is retried before "busy", even when no wait is asked for
+
+
 @contextmanager
 def pair_lock(pair: Pair, reentrant: bool = True, wait: float = 0):
     """One sync or change of a pair at a time, across processes and threads. The thread that holds it
@@ -66,7 +69,8 @@ def pair_lock(pair: Pair, reentrant: bool = True, wait: float = 0):
         return
     pair.dir.mkdir(parents=True, exist_ok=True)
     f = open(pair.dir / "lock", "a")
-    end = time.monotonic() + wait
+    # Always allow a moment: is_running takes this lock for an instant to look, and must not turn a sync away
+    end = time.monotonic() + max(wait, LOCK_GRACE)
     while True:
         try:
             fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -75,7 +79,7 @@ def pair_lock(pair: Pair, reentrant: bool = True, wait: float = 0):
             if time.monotonic() >= end:
                 f.close()
                 raise Busy("This folder is busy: a sync or another change is running. Try again when it has finished.")
-            time.sleep(0.5)
+            time.sleep(0.5 if wait > LOCK_GRACE else 0.02)
     with _held_guard:
         _held[key] = [me, 1]
     try:

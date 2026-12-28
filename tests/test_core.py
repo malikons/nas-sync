@@ -1197,3 +1197,13 @@ def test_stop_without_a_note_still_spares_newer_waiters(w, monkeypatch):
     finally:
         monkeypatch.setattr(c.os, "kill", real_kill)
     assert killed == [] and newer.exists() and half.exists()
+
+
+def test_a_busy_check_at_the_same_moment_doesnt_turn_a_sync_away(w):
+    import fcntl, threading
+    a, *_ = three(w); w.use("a"); p = w.pairs["a"]
+    p.dir.mkdir(parents=True, exist_ok=True)
+    probe = open(p.dir / "lock", "a"); fcntl.flock(probe, fcntl.LOCK_EX)   # what is_running holds for an instant
+    threading.Timer(0.05, lambda: (fcntl.flock(probe, fcntl.LOCK_UN), probe.close())).start()
+    with c.pair_lock(p, reentrant=False):       # no wait asked for: still not refused over a check
+        pass
