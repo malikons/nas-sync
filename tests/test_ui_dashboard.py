@@ -63,7 +63,6 @@ async def test_settings_errors_are_shown_not_crashes(home, monkeypatch, err):
         await until(pilot, lambda: seen, "remove refused")
         assert app.is_running and [x.id for x in c.load_pairs()] == ["docs"]
         assert (c.units_dir() / "nas-sync-docs.timer").exists()       # nothing half-done: the timer stays
-        monkeypatch.undo()
 
 
 @pytest.mark.asyncio

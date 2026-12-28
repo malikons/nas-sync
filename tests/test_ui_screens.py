@@ -218,3 +218,33 @@ async def test_marks_are_cleared_after_the_action_that_used_them(home, monkeypat
         await until(pilot, lambda: (h / "Docs" / "a.txt").exists() and not app.screen.acting, "restored")
         await pilot.pause(0.3)
         assert app.screen.query_one("#old").marked == set()
+
+
+@pytest.mark.asyncio
+async def test_a_failed_action_keeps_its_marks_and_other_tables_keep_theirs(home, monkeypatch):
+    h, nas = home; p = one_pair(h, nas)
+    b = nas / "Docs" / c.TRASH / "2026-12-28_201500_host"; b.mkdir(parents=True)
+    for i in range(3): (b / f"t{i}.txt").write_text("t")
+    for n in ("a", "b"):
+        f = p.backups / f".bak.1.{n}.txt"; f.parent.mkdir(parents=True, exist_ok=True); f.write_text("old " + n)
+    real_restore = c.restore_trash
+    monkeypatch.setattr(c, "restore_trash", lambda *a: (_ for _ in ()).throw(c.SyncError("The NAS folder can't be reached right now.")))
+    app = ui.NasSync()
+    async with app.run_test(size=(110, 36)) as pilot:
+        await until(pilot, lambda: mounted(app.screen, ui.Dashboard), "dashboard")
+        await pilot.press("u"); await until(pilot, lambda: mounted(app.screen, ui.Recover) and app.screen.query_one("#trash").items, "recover")
+        t = app.screen.query_one("#trash"); t.focus(); t.move_cursor(row=0)
+        await pilot.press("space"); await pilot.press("space")                # t0 and t1 marked
+        await click(pilot, "#untrash")
+        await until(pilot, lambda: not app.screen.acting, "failed")
+        await pilot.pause(0.5)
+        t = app.screen.query_one("#trash")
+        assert [i["path"] for i in t.chosen()] == ["t0.txt", "t1.txt"]        # still marked, and shown as marked
+        assert str(t.get_cell("0", "mark")) == "●"
+        app.screen.query_one("#tabs", TabbedContent).active = "t-old"; await pilot.pause()
+        app.screen.query_one("#old").marked = {0}
+        app.screen.query_one("#old").update_cell("0", "mark", "●")
+        monkeypatch.setattr(c, "restore_trash", real_restore)     # never undo(): that also undoes the throwaway HOME
+        await click(pilot, "#unold"); await until(pilot, lambda: not app.screen.acting, "restored"); await pilot.pause(0.5)
+        assert app.screen.query_one("#old").marked == set()
+        assert [i["path"] for i in app.screen.query_one("#trash").chosen()] == ["t0.txt", "t1.txt"]

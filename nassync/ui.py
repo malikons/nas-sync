@@ -184,6 +184,18 @@ class PickTable(DataTable):
         self.update_cell(str(i), "mark", Text("●", HI) if i in self.marked else "")
         self.action_cursor_down()
 
+    def marked_keys(self, items: list[dict]) -> set:
+        """Keys of those items that are marked: the marks an action on them uses up."""
+        on = {self.key(self.items[i]) for i in self.marked if i < len(self.items)}
+        return {k for k in map(self.key, items) if k in on}
+
+    def forget(self, keys: set) -> None:
+        """Unmark these items, and show it."""
+        for i in sorted(self.marked):
+            if i < len(self.items) and self.key(self.items[i]) in keys:
+                self.marked.discard(i)
+                self.update_cell(str(i), "mark", "")
+
     def chosen(self) -> list[dict]:
         if self.marked:
             return [self.items[i] for i in sorted(self.marked)]
@@ -260,10 +272,16 @@ class Sub(Fresh, Screen):
     def load(self) -> None:
         pass
 
-    def unmark(self) -> None:
-        """After an action: its marks are used up, so the next action can't repeat it by accident."""
-        for t in self.query(PickTable):
-            t.marked.clear()
+    def used(self, sel: str, items: list[dict]) -> tuple:
+        """What an action takes from a table, to unmark once it has worked (see used_up)."""
+        t = self.query_one(sel, PickTable)
+        return t, t.marked_keys(items)
+
+    def used_up(self, used: tuple | None) -> None:
+        """After an action worked: unmark exactly the items it took, so the next can't repeat it by accident.
+        Marks on other items, other tables, or after a failure stay."""
+        if used and used[0].is_mounted:
+            used[0].forget(used[1])
 
     def run_batch(self, fn, items: list) -> core.Batch:
         """From a worker: fn(item) for each item, NAS checked once, with progress shown and x to stop."""
@@ -931,7 +949,10 @@ class Dashboard(Fresh, Screen):
 
     def action_stop(self) -> None:
         if self.current:
-            core.stop_run(self.current)
+            try:
+                core.stop_run(self.current)
+            except OSError as e:
+                self.notify(f"Couldn't stop it: {error_text(e)}", severity="error", markup=False)
 
     def action_pause(self) -> None:
         if self.current:                # read the table here, on the UI thread
@@ -1072,23 +1093,24 @@ class Browse(Sub):
 
         def go(yes: bool | None) -> None:
             if yes:
-                self._delete([g["path"] for g in got])
+                self._delete([g["path"] for g in got], self.used("#files", got))
         self.app.push_screen(Ask(f"Delete {plural(len(got), 'item')} everywhere?",
                                  f"{names}{more}\n\nThey move to the NAS trash, and each computer removes its copy at its next "
                                  "sync. You can restore them under Recover until you empty the trash.",
                                  "Delete everywhere", danger=True), go)
 
     @work(thread=True, group="act")
-    def _delete(self, rels: list[str]) -> None:
+    def _delete(self, rels: list[str], used: tuple) -> None:
         try:
             aid = core.approve_paths(self.pair, "local", rels)      # what this machine has now, nothing more
             n = core.delete_everywhere(self.pair, rels)
             core.start_run(self.pair, "--approve", aid)
         except (SyncError, OSError) as e:
             self.fail(e)
+            self.app.call_from_thread(self.load)
         else:
             self.say(f"Moved {plural(n, 'item')} to the NAS trash.")
-        self.app.call_from_thread(lambda: (self.unmark(), self.load()))
+            self.app.call_from_thread(lambda: (self.used_up(used), self.load()))
 
     def action_rename(self) -> None:
         t = self.query_one(PickTable)
@@ -1111,28 +1133,29 @@ class Browse(Sub):
             self.fail(e)
         else:
             self.say("Renamed. Each computer follows at its next sync.")
-        self.app.call_from_thread(lambda: (self.unmark(), self.load()))
+        self.app.call_from_thread(self.load)
 
     def action_copy(self) -> None:
         got = [g for g in self.query_one(PickTable).chosen() if not g["here"] or g["dir"]]
         if got and self.held():
             return
         if got:
-            self._copy([g["path"] for g in got])
+            self._copy([g["path"] for g in got], self.used("#files", got))
         else:
             self.notify("That's already on this computer.")
 
     @work(thread=True, group="act")
-    def _copy(self, rels: list[str]) -> None:
+    def _copy(self, rels: list[str], used: tuple) -> None:
         self.say("Copying…")
         try:
             res = self.run_batch(lambda r: core.bring_back(self.pair, r), rels)
             text = copied_text(res.results) + self.stopped(res, len(rels))
         except (SyncError, OSError) as e:
             self.fail(e)
+            self.app.call_from_thread(self.load)
         else:
             self.say(text)
-        self.app.call_from_thread(lambda: (self.unmark(), self.load()))
+            self.app.call_from_thread(lambda: (self.used_up(used), self.load()))
 
 
 # ------------------------------------------------------------------ review
@@ -1236,15 +1259,16 @@ class Review(Sub):
                 self.query_one("#tabs", TabbedContent).active = tab
         self.later("conflicts", n, done)
 
-    def act(self, text: str, fn, sync: tuple | None = ()) -> None:
+    def act(self, text: str, fn, sync: tuple | None = (), used: tuple | None = None) -> None:
         if self.held():
             return
         self.acting = True
         self.gate()
-        self._act(text, fn, sync)
+        self._act(text, fn, sync, used)
 
     @work(thread=True, group="act")
-    def _act(self, text: str, fn, sync: tuple | None) -> None:
+    def _act(self, text: str, fn, sync: tuple | None, used: tuple | None) -> None:
+        ok = False
         try:
             more = fn()
             flags: tuple = ()
@@ -1256,16 +1280,18 @@ class Review(Sub):
                 text, flags = more.get("text", text), more.get("flags", ())
             if sync is not None:
                 core.start_run(self.pair, *sync, *flags)
+            ok = True
         except (SyncError, OSError) as e:
             self.fail(e)
         else:
             self.say(text)
             time.sleep(1.5)
-        self.app.call_from_thread(self.done_acting)
+        self.app.call_from_thread(self.done_acting, ok, used)
 
-    def done_acting(self) -> None:
+    def done_acting(self, ok: bool = False, used: tuple | None = None) -> None:
         self.acting = False
-        self.unmark()
+        if ok:
+            self.used_up(used)
         self.load()
 
     @on(Button.Pressed)
@@ -1298,20 +1324,21 @@ class Review(Sub):
                 res = self.run_batch(lambda i: core.settle_conflict(p, i, b == "usecopy"), got)
                 return {"text": f"Settled {plural(len(res.results), 'conflict')}." + self.stopped(res, len(got)),
                         "flags": ("--approve", aid)}
-            self.act(f"Settled {plural(len(got), 'conflict')}.", settle)
+            self.act(f"Settled {plural(len(got), 'conflict')}.", settle, used=self.used("#conflicts", got))
         elif b == "bring" and pick("#kept"):
             got = pick("#kept")
 
             def bring() -> str:
                 res = self.run_batch(lambda i: core.bring_back(p, i["path"]), got)
                 return copied_text(res.results) + self.stopped(res, len(got))
-            self.act("Copied back to this computer.", bring)
+            self.act("Copied back to this computer.", bring, used=self.used("#kept", got))
         elif b == "everywhere" and pick("#kept"):
+            took = self.used("#kept", pick("#kept"))
             got = [i["path"] for i in pick("#kept")]
 
             def go2(yes: bool | None) -> None:
                 if yes:
-                    self.act("Moved to the NAS trash.", lambda: core.delete_everywhere(p, got))
+                    self.act("Moved to the NAS trash.", lambda: core.delete_everywhere(p, got), used=took)
             self.app.push_screen(Ask(f"Delete {plural(len(got), 'item')} everywhere?", "\n".join("• " + show(x) for x in got[:12])
                                      + "\n\nThey move to the NAS trash, and your other computers remove them at their next sync.",
                                      "Delete everywhere", danger=True), go2)
@@ -1365,30 +1392,33 @@ class Recover(Sub):
             self.gate()
         self.later("load", n, done)
 
-    def act(self, text: str, fn, sync: bool = True) -> None:
+    def act(self, text: str, fn, sync: bool = True, used: tuple | None = None) -> None:
         if self.held():
             return
         self.acting = True
         self.gate()
-        self._act(text, fn, sync)
+        self._act(text, fn, sync, used)
 
     @work(thread=True, group="act")
-    def _act(self, text: str, fn, sync: bool) -> None:
+    def _act(self, text: str, fn, sync: bool, used: tuple | None) -> None:
+        ok = False
         try:
             more = fn()
             if isinstance(more, str):       # fn says what actually happened
                 text = more
             if sync:
                 core.start_run(self.pair)
+            ok = True
         except (SyncError, OSError) as e:
             self.fail(e)
         else:
             self.say(text)
-        self.app.call_from_thread(self.done_acting)
+        self.app.call_from_thread(self.done_acting, ok, used)
 
-    def done_acting(self) -> None:
+    def done_acting(self, ok: bool = False, used: tuple | None = None) -> None:
         self.acting = False
-        self.unmark()
+        if ok:
+            self.used_up(used)
         self.load()
 
     @on(Button.Pressed)
@@ -1400,10 +1430,11 @@ class Recover(Sub):
             def untrash() -> str:
                 res = self.run_batch(lambda i: core.restore_trash(p, i["batch"], i["path"]), got)
                 return f"Restored {plural(len(res.results), 'item')}." + self.stopped(res, len(got))
-            self.act("Restored.", untrash)
+            self.act("Restored.", untrash, used=self.used("#trash", got))
         elif e.button.id == "unold":
             got = self.query_one("#old", PickTable).chosen()
-            self.act(f"Restored {plural(len(got), 'version')}.", lambda: [core.restore_backup(p, i["file"], i["path"]) for i in got])
+            self.act(f"Restored {plural(len(got), 'version')}.", lambda: [core.restore_backup(p, i["file"], i["path"]) for i in got],
+                     used=self.used("#old", got))
         elif e.button.id == "empty":
             n = len(self.query_one("#trash", PickTable).items)
 
