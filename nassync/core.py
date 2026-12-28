@@ -154,21 +154,78 @@ class Pair:
         return self.dir / "sync.log"
 
 
+CONFIG_VERSION = 1
+PAIR_ID = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
+GENERATION = re.compile(r"^([0-9a-f]{12})?$")
+
+
+def _check_pair(n: int, raw) -> Pair:
+    """A Pair from one entry of the settings file, or SyncError naming the field that is wrong."""
+    if not isinstance(raw, dict):
+        raise ValueError(f"folder {n} isn't a set of settings")
+    known = {f.name: f for f in fields(Pair)}
+    vals = {k: v for k, v in raw.items() if k in known}      # unknown keys: from a newer version, ignored
+    for k in ("id", "name", "local", "remote"):
+        if k not in vals:
+            raise ValueError(f"folder {n} has no {k}")
+
+    def bad(k: str, what: str) -> ValueError:
+        return ValueError(f"folder {n}: {k} must be {what}, not {vals[k]!r}")
+
+    def is_int(v) -> bool:
+        return isinstance(v, int) and not isinstance(v, bool)
+    checks = {
+        "id": (lambda v: isinstance(v, str) and PAIR_ID.match(v), "lowercase letters, digits and dashes"),
+        "name": (lambda v: isinstance(v, str) and v.strip() and "\n" not in v, "a non-empty name"),
+        "local": (lambda v: isinstance(v, str) and os.path.isabs(v) and "\n" not in v, "a full path"),
+        "remote": (lambda v: isinstance(v, str) and os.path.isabs(v) and "\n" not in v, "a full path"),
+        "share_id": (lambda v: isinstance(v, str), "text"),
+        "interval": (lambda v: is_int(v) and 1 <= v <= 1440, "a number of minutes from 1 to 1440"),
+        "max_delete": (lambda v: is_int(v) and 0 <= v <= 1_000_000, "a number from 0 to 1000000"),
+        "versions": (lambda v: is_int(v) and 0 <= v <= 100, "a number from 0 to 100"),
+        "paused": (lambda v: isinstance(v, bool), "true or false"),
+        "protect": (lambda v: isinstance(v, bool), "true or false"),
+        "notify": (lambda v: isinstance(v, bool), "true or false"),
+        "ignore": (lambda v: isinstance(v, list) and all(isinstance(x, str) and "/" not in x for x in v),
+                   "a list of names without slashes"),
+        "generation": (lambda v: isinstance(v, str) and GENERATION.match(v), "12 hex digits"),
+    }
+    for k, (ok, what) in checks.items():
+        if k in vals and not ok(vals[k]):
+            raise bad(k, what)
+    return Pair(**vals)
+
+
 def load_pairs() -> list[Pair]:
+    """The synced folders. A settings file that is damaged, from a newer version, or holds a value this
+    version can't use is refused with the reason, never half-read."""
     path = config_dir() / "config.json"
     if not path.exists():
         return []
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-        known = {f.name for f in fields(Pair)}
-        return [Pair(**{k: v for k, v in p.items() if k in known}) for p in raw["folders"]]
-    except (ValueError, KeyError, TypeError) as e:
-        raise SyncError(f"The settings file {path} can't be read ({e}). Fix or move it, then start again.")
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except ValueError as e:
+            raise ValueError(f"it isn't valid JSON: {e}")
+        if not isinstance(raw, dict) or not isinstance(raw.get("folders"), list):
+            raise ValueError("it has no list of folders")
+        v = raw.get("version")
+        if not isinstance(v, int) or isinstance(v, bool) or v < 1:
+            raise ValueError("it has no valid version number")
+        if v > CONFIG_VERSION:
+            raise ValueError(f"it was written by a newer version of nas-sync (settings version {v})")
+        pairs = [_check_pair(i, p) for i, p in enumerate(raw["folders"], 1)]
+        ids = [p.id for p in pairs]
+        if dup := next((x for x in ids if ids.count(x) > 1), None):
+            raise ValueError(f"the folder id {dup!r} appears twice")
+        return pairs
+    except (ValueError, OSError) as e:
+        raise SyncError(f"The settings file {path} can't be used: {e}. Fix or move it, then start again.")
 
 
 def save_pairs(pairs: list[Pair]) -> None:
     write_atomic(config_dir() / "config.json",
-                 json.dumps({"version": 1, "folders": [asdict(p) for p in pairs]}, indent=2) + "\n")
+                 json.dumps({"version": CONFIG_VERSION, "folders": [asdict(p) for p in pairs]}, indent=2) + "\n")
 
 
 def find_pair(key: str) -> Pair:
