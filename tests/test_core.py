@@ -964,3 +964,45 @@ def test_a_linked_trash_batch_is_never_used(w):
     with pytest.raises(c.SyncError, match="link"):
         c.restore_trash(p, "2026-01-01_000000_host", "secret.txt")
     assert (out / "secret.txt").exists() and not (w.nas / "secret.txt").exists()
+
+
+def test_a_timed_out_probe_is_reaped_in_the_background(w, monkeypatch):
+    import subprocess as sp
+    calls = []
+
+    class Stuck:
+        def __init__(self, *a, **k): pass
+        def wait(self, timeout=None):
+            calls.append(timeout)
+            if timeout is not None:
+                raise sp.TimeoutExpired("ls", timeout)
+        def kill(self): calls.append("kill")
+    monkeypatch.setattr(c.subprocess, "Popen", Stuck)
+    assert c.probe("/nowhere", timeout=0.1) is False
+    end = time.time() + 5
+    while None not in calls and time.time() < end:
+        time.sleep(0.05)
+    assert calls[:2] == [0.1, "kill"] and None in calls          # waited for, so no zombie is left
+
+
+def test_a_batch_checks_the_nas_once(w, monkeypatch):
+    a, *_ = three(w); w.use("a"); p = w.pairs["a"]
+    for i in range(5): put(w.nas / f"n{i}.txt", "x")
+    n = {"probes": 0}; real = c.probe
+    monkeypatch.setattr(c, "probe", lambda *a, **k: (n.__setitem__("probes", n["probes"] + 1), real(*a, **k))[1])
+    res = c.batch(p, lambda r: c.bring_back(p, r), [f"n{i}.txt" for i in range(5)])
+    assert n["probes"] == 1 and [x["copied"] for x in res.results] == [1] * 5 and not res.cancelled
+    c.bring_back(p, "n0.txt"); assert n["probes"] == 2                        # outside a batch: checked again
+
+
+def test_a_batch_reports_progress_and_can_be_cancelled(w):
+    a, *_ = three(w); w.use("a"); p = w.pairs["a"]
+    seen, stop = [], {"now": False}
+
+    def step(i):
+        if i == 2:
+            stop["now"] = True
+        return i
+    res = c.batch(p, step, list(range(10)), progress=lambda done, total: seen.append((done, total)),
+                  cancelled=lambda: stop["now"])
+    assert res.results == [0, 1, 2] and res.cancelled and seen[-1] == (3, 10)

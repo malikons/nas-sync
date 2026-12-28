@@ -171,7 +171,8 @@ class PickTable(DataTable):
 
 class Sub(Fresh, Screen):
     """Shared behaviour of the screens that open from the dashboard."""
-    BINDINGS = [Binding("escape", "back", "Back")]
+    BINDINGS = [Binding("escape", "back", "Back"), Binding("x", "cancel", "Stop", show=False)]
+    cancel_asked = False
     heading = ""
     # Screens that change the folder: they reload when a sync finishes, and hold these buttons while a
     # sync of the folder runs or one of their own changes is under way.
@@ -237,6 +238,36 @@ class Sub(Fresh, Screen):
 
     def load(self) -> None:
         pass
+
+    def run_batch(self, fn, items: list) -> core.Batch:
+        """From a worker: fn(item) for each item, NAS checked once, with progress shown and x to stop."""
+        self.cancel_asked = False
+
+        def progress(done: int, total: int) -> None:
+            if total >= 10:
+                self.app.call_from_thread(self._progress, done, total)
+        try:
+            return core.batch(self.pair, fn, items, progress, lambda: self.cancel_asked)
+        finally:
+            self.app.call_from_thread(self._progress, None, None)
+
+    def _progress(self, done: int | None, total: int | None) -> None:
+        if not self.is_mounted or not self.query("#sub-note"):
+            return
+        note = self.query_one("#sub-note", Static)
+        if done is None:
+            note.display = self.syncing
+            note.update(Text(self.BUSY_NOTE, WARN))
+        else:
+            note.display = True
+            note.update(Text(f"Working: {done} of {total} done. Press x to stop after the current one.", HI))
+
+    def action_cancel(self) -> None:
+        self.cancel_asked = True
+
+    @staticmethod
+    def stopped(res: core.Batch, total: int) -> str:
+        return f" Stopped after {len(res.results)} of {total}." if res.cancelled else ""
 
     def action_back(self) -> None:
         self.app.pop_screen()
@@ -923,11 +954,15 @@ class Browse(Sub):
     WATCH = ("",)       # no buttons; its keys check held()
     BINDINGS = [Binding("enter", "open", "Open folder", show=True), Binding("backspace", "up", "Up"),
                 Binding("d", "delete", "Delete everywhere"), Binding("n", "rename", "Rename everywhere"),
-                Binding("c", "copy", "Copy here"), Binding("r", "retry", "Reload")]
+                Binding("c", "copy", "Copy here"), Binding("r", "retry", "Reload"),
+                Binding("m", "more", "Show more", show=False)]
+    PAGE = 2000         # rows shown at a time: a huge folder would make the table slow
 
     def __init__(self, pair: Pair) -> None:
         super().__init__(pair)
         self.rel = ""
+        self.items: list[dict] = []
+        self.shown = self.PAGE
 
     def compose(self) -> ComposeResult:
         yield from self.top()
@@ -958,16 +993,29 @@ class Browse(Sub):
             return
 
         def done() -> None:
-            self.rel = rel
-            t = self.query_one("#files", PickTable)
-            t.fill(["Name", "Size", "Changed", "On this computer"], items, lambda i: (
-                Text(("▸ " if i["dir"] else "  ") + show(i["name"]), "bold" if i["dir"] else ""),
-                "" if i["dir"] else size_text(i["size"]), when(i["mtime"]),
-                Text("yes", OK) if i["here"] else Text("NAS only", WARN)))
-            self.query_one("#crumb", Static).update(Text(
-                f"{show(self.pair.remote)}/{rel}   {plural(len(items), 'item')}" + ("" if items else ". Nothing here yet.") + ".  Enter opens a folder, Space marks several.", DIM))
-            t.focus()
+            if rel != getattr(self, "_shown_rel", None):
+                self.shown = self.PAGE          # a new folder starts at its first page
+            self._shown_rel, self.rel, self.items = rel, rel, items
+            self.show_page()
+            self.query_one("#files", PickTable).focus()
         self.later("load", n, done)
+
+    def show_page(self) -> None:
+        items, rel = self.items, self.rel
+        page = items[:self.shown]
+        self.query_one("#files", PickTable).fill(["Name", "Size", "Changed", "On this computer"], page, lambda i: (
+            Text(("▸ " if i["dir"] else "  ") + show(i["name"]), "bold" if i["dir"] else ""),
+            "" if i["dir"] else size_text(i["size"]), when(i["mtime"]),
+            Text("yes", OK) if i["here"] else Text("NAS only", WARN)))
+        more = (f" Showing the first {len(page)} of {len(items)}; m shows more." if len(items) > len(page) else "")
+        self.query_one("#crumb", Static).update(Text(
+            f"{show(self.pair.remote)}/{rel}   {plural(len(items), 'item')}" + ("" if items else ". Nothing here yet.")
+            + "." + more + "  Enter opens a folder, Space marks several.", DIM))
+
+    def action_more(self) -> None:
+        if len(self.items) > self.shown:
+            self.shown += self.PAGE
+            self.show_page()
 
     def action_retry(self) -> None:
         self.load()
@@ -1047,7 +1095,8 @@ class Browse(Sub):
     def _copy(self, rels: list[str]) -> None:
         self.say("Copying…")
         try:
-            text = copied_text([core.bring_back(self.pair, r) for r in rels])
+            res = self.run_batch(lambda r: core.bring_back(self.pair, r), rels)
+            text = copied_text(res.results) + self.stopped(res, len(rels))
         except (SyncError, OSError) as e:
             self.fail(e)
         else:
@@ -1163,10 +1212,15 @@ class Review(Sub):
     def _act(self, text: str, fn, sync: tuple | None) -> None:
         try:
             more = fn()
+            flags: tuple = ()
             if isinstance(more, str):       # fn says what actually happened
                 text = more
+            elif isinstance(more, tuple):   # flags for the sync that follows
+                flags = more
+            elif isinstance(more, dict):    # both
+                text, flags = more.get("text", text), more.get("flags", ())
             if sync is not None:
-                core.start_run(self.pair, *sync, *(more if isinstance(more, tuple) else ()))
+                core.start_run(self.pair, *sync, *flags)
         except (SyncError, OSError) as e:
             self.fail(e)
         else:
@@ -1203,15 +1257,19 @@ class Review(Sub):
         elif b in ("keepcur", "usecopy") and pick("#conflicts"):
             got = pick("#conflicts")
 
-            def settle() -> tuple:
+            def settle() -> dict:
                 aid = core.approve_paths(p, "local", [i["path"] for i in got])
-                for i in got:
-                    core.settle_conflict(p, i, b == "usecopy")
-                return ("--approve", aid)
+                res = self.run_batch(lambda i: core.settle_conflict(p, i, b == "usecopy"), got)
+                return {"text": f"Settled {plural(len(res.results), 'conflict')}." + self.stopped(res, len(got)),
+                        "flags": ("--approve", aid)}
             self.act(f"Settled {plural(len(got), 'conflict')}.", settle)
         elif b == "bring" and pick("#kept"):
             got = pick("#kept")
-            self.act("Copied back to this computer.", lambda: copied_text([core.bring_back(p, i["path"]) for i in got]))
+
+            def bring() -> str:
+                res = self.run_batch(lambda i: core.bring_back(p, i["path"]), got)
+                return copied_text(res.results) + self.stopped(res, len(got))
+            self.act("Copied back to this computer.", bring)
         elif b == "everywhere" and pick("#kept"):
             got = [i["path"] for i in pick("#kept")]
 
@@ -1281,7 +1339,9 @@ class Recover(Sub):
     @work(thread=True, group="act")
     def _act(self, text: str, fn, sync: bool) -> None:
         try:
-            fn()
+            more = fn()
+            if isinstance(more, str):       # fn says what actually happened
+                text = more
             if sync:
                 core.start_run(self.pair)
         except (SyncError, OSError) as e:
@@ -1299,7 +1359,11 @@ class Recover(Sub):
         p = self.pair
         if e.button.id == "untrash":
             got = self.query_one("#trash", PickTable).chosen()
-            self.act(f"Restored {plural(len(got), 'file')}.", lambda: [core.restore_trash(p, i["batch"], i["path"]) for i in got])
+
+            def untrash() -> str:
+                res = self.run_batch(lambda i: core.restore_trash(p, i["batch"], i["path"]), got)
+                return f"Restored {plural(len(res.results), 'item')}." + self.stopped(res, len(got))
+            self.act("Restored.", untrash)
         elif e.button.id == "unold":
             got = self.query_one("#old", PickTable).chosen()
             self.act(f"Restored {plural(len(got), 'version')}.", lambda: [core.restore_backup(p, i["file"], i["path"]) for i in got])

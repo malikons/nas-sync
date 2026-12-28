@@ -425,3 +425,41 @@ async def test_browse_can_try_again_after_a_failure(home, monkeypatch):
         await until(pilot, lambda: "isn't reachable" in crumb() and "r to try again" in crumb(), "failure shown")
         broken["on"] = False; await pilot.press("r")
         await until(pilot, lambda: app.screen.query_one("#files").items, "loaded on retry")
+
+
+@pytest.mark.asyncio
+async def test_browse_shows_a_long_folder_in_pages(home, monkeypatch):
+    h, nas = home; p = one_pair(h, nas)
+    many = [{"name": f"f{i:05}", "path": f"f{i:05}", "dir": False, "size": 1, "mtime": 0, "here": True} for i in range(4500)]
+    monkeypatch.setattr(c, "list_dir", lambda *a: many)
+    app = ui.NasSync()
+    async with app.run_test(size=(110, 36)) as pilot:
+        await until(pilot, lambda: isinstance(app.screen, ui.Dashboard), "dashboard")
+        await pilot.press("b"); await until(pilot, lambda: isinstance(app.screen, ui.Browse) and app.screen.query_one("#files").items, "browse")
+        crumb = lambda: str(app.screen.query_one("#crumb", Static).render())
+        assert len(app.screen.query_one("#files").items) == 2000 and "first 2000 of 4500" in crumb()
+        await pilot.press("m"); await until(pilot, lambda: len(app.screen.query_one("#files").items) == 4000, "more")
+        await pilot.press("m"); await until(pilot, lambda: len(app.screen.query_one("#files").items) == 4500, "all")
+        assert "4500 items" in crumb()
+
+
+@pytest.mark.asyncio
+async def test_restoring_many_shows_progress_and_x_stops_it(home, monkeypatch):
+    h, nas = home; p = one_pair(h, nas)
+    b = nas / "Docs" / c.TRASH / "2026-12-28_201500_host"; b.mkdir(parents=True)
+    for i in range(30): (b / f"t{i:02}.txt").write_text("t")
+    slow(monkeypatch, "restore_trash", lambda *a: True, 0.1)
+    seen = []
+    app = ui.NasSync()
+    async with app.run_test(size=(110, 36)) as pilot:
+        await until(pilot, lambda: isinstance(app.screen, ui.Dashboard), "dashboard")
+        await pilot.press("u"); await until(pilot, lambda: isinstance(app.screen, ui.Recover) and app.screen.query_one("#trash").items, "recover")
+        monkeypatch.setattr(app.screen, "notify", lambda text, **k: seen.append(text))
+        t = app.screen.query_one("#trash"); t.marked = set(range(30))
+        await click(pilot, "#untrash")
+        note = lambda: str(app.screen.query_one("#sub-note", Static).render())
+        await until(pilot, lambda: "Working:" in note() and "of 30" in note(), "progress")
+        await pilot.press("x")
+        await until(pilot, lambda: any("Stopped after" in x for x in seen), "stopped")
+        restored = len(list((nas / "Docs").glob("t*.txt")))
+        assert 0 < restored < 30 and any(f"Restored {restored} items. Stopped after {restored} of 30." == x for x in seen), seen

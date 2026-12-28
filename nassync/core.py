@@ -417,6 +417,8 @@ def probe(path: str, timeout: float = 25) -> bool:
         return p.wait(timeout) == 0
     except subprocess.TimeoutExpired:
         p.kill()
+        # A process stuck on a dead mount may die only when the mount answers: reap it then, without waiting
+        threading.Thread(target=p.wait, daemon=True, name="reap probe").start()
         return False
 
 
@@ -1443,8 +1445,41 @@ def _safe(root: str, rel: str) -> Path:
     return p
 
 
+_checked = threading.local()
+
+
+@dataclass
+class Batch:
+    results: list
+    cancelled: bool = False
+
+
+def batch(pair: Pair, fn, items: list, progress=None, cancelled=None) -> Batch:
+    """fn(item) for each item, checking the NAS once for the whole batch rather than once per item.
+    progress(done, total) is called after each item; cancelled() is asked before each one, and stops the
+    batch when true. An error stops it too, after the items before it are done."""
+    need_nas(pair)
+    key = (pair.remote, pair.share_id)
+    outer = getattr(_checked, "key", None)
+    _checked.key = key
+    try:
+        out = Batch([])
+        for item in items:
+            if cancelled and cancelled():
+                out.cancelled = True
+                break
+            out.results.append(fn(item))
+            if progress:
+                progress(len(out.results), len(items))
+        return out
+    finally:
+        _checked.key = outer
+
+
 def need_nas(pair: Pair) -> None:
     """The NAS folder answers and is the one this pair was set up with."""
+    if getattr(_checked, "key", None) == (pair.remote, pair.share_id):
+        return              # checked at the start of this batch
     if not probe(os.path.join(pair.remote, MARKER)):
         raise SyncError("The NAS folder can't be reached right now.")
     if not pair.share_id or read_marker(pair.remote) != pair.share_id:
