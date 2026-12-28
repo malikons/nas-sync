@@ -173,3 +173,10 @@ async def test_pause_and_remove_show_timer_problems(home, monkeypatch):
         await click(pilot, "#remove"); await click(pilot, "#yes")
         await until(pilot, lambda: not c.load_pairs() and seen, "removed")
         assert any("wasn't removed cleanly" in t for t in seen), seen
+
+
+def test_copied_text_says_what_was_left_alone():
+    assert ui.copied_text([{"copied": 2, "skipped": []}]) == "Copied 2 files to this computer."
+    t = ui.copied_text([{"copied": 1, "skipped": ["d/x.txt"]}])
+    assert "1 file" in t and "d/x.txt" in t and "left as it is" in t
+    assert ui.copied_text([{"copied": 0, "skipped": ["a", "b", "c", "d"]}]).startswith("Nothing needed copying.")

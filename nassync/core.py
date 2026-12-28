@@ -1354,13 +1354,29 @@ def list_dir(pair: Pair, rel: str) -> list[dict]:
 def delete_everywhere(pair: Pair, rels: list[str]) -> int:
     """Move items to the NAS trash. The next sync removes them from every machine."""
     need_both(pair)
-    stamp = f"{datetime.now():%Y-%m-%d_%H%M%S}_{re.sub(r'[^A-Za-z0-9-]', '', socket.gethostname()) or 'machine'}"
+    host = re.sub(r"[^A-Za-z0-9-]", "", socket.gethostname()) or "machine"
+    when = f"{datetime.now():%Y-%m-%d_%H%M%S}"
+    srcs = [(rel, _safe(pair.remote, rel)) for rel in rels]
+    if not any(os.path.lexists(x) for _, x in srcs):
+        return 0
+    trash = Path(pair.remote, TRASH)
+    trash.mkdir(exist_ok=True)
+    for k in range(1, 1000):        # a batch of its own, even for two deletes in the same second
+        batch = trash / (f"{when}_{host}" if k == 1 else f"{when}-{k}_{host}")
+        try:
+            batch.mkdir()
+            break
+        except FileExistsError:
+            continue
+    else:
+        raise SyncError("The NAS trash has too many batches from this second. Try again.")
     n = 0
-    for rel in rels:
-        src = _safe(pair.remote, rel)
+    for rel, src in srcs:
         if not os.path.lexists(src):
             continue
-        dst = Path(pair.remote, TRASH, stamp, rel)
+        dst = batch / rel
+        if os.path.lexists(dst):
+            raise SyncError(f"“{rel}” is already in this trash batch. Nothing more was moved.")
         dst.parent.mkdir(parents=True, exist_ok=True)
         os.rename(src, dst)
         n += 1
@@ -1393,50 +1409,74 @@ def _private_tmp(near: Path) -> Path:
     return tmp
 
 
-def _copy(src: Path, dst: Path) -> None:
-    """Copy a file, link or folder, keeping permissions and times. Never overwrites anything already there.
-    A folder is created private and gets its own permissions only once its contents are in."""
+def _place(tmp: Path, dst: Path) -> bool:
+    """Move a finished temporary file or link to dst only if nothing is there; never overwrites.
+    False if dst already exists."""
+    try:
+        os.link(tmp, dst, follow_symlinks=False)        # fails if dst exists, even if it appears just now
+    except FileExistsError:
+        return False
+    except OSError:                                     # a file system without hard links
+        if os.path.lexists(dst):
+            return False
+        os.rename(tmp, dst)
+        return True
+    os.unlink(tmp)
+    return True
+
+
+def _copy(src: Path, dst: Path, done: dict | None = None) -> dict:
+    """Copy a file, link or folder, keeping permissions and times. Never overwrites: anything already at
+    the destination is left as it is and listed under "skipped". A folder is created private and gets its
+    own permissions only once its contents are in. Returns {"copied": n, "skipped": [paths]}."""
+    done = done if done is not None else {"copied": 0, "skipped": []}
     dst.parent.mkdir(parents=True, exist_ok=True)
     if src.is_dir() and not src.is_symlink():
         made = not os.path.lexists(dst)
         if made:
             os.mkdir(dst, 0o700)
+        elif dst.is_symlink() or not dst.is_dir():
+            done["skipped"].append(str(dst))
+            return done
         for item in src.iterdir():
-            _copy(item, dst / item.name)
+            _copy(item, dst / item.name, done)
         if made:
             shutil.copystat(src, dst)
             os.chmod(dst, _mode(src))
-        return
+        return done
     if os.path.lexists(dst):
-        return
+        done["skipped"].append(str(dst))
+        return done
     if src.is_symlink():
         tmp = dst.with_name(f".{APP}-part-{uuid.uuid4().hex[:8]}")
-        try:
-            os.symlink(os.readlink(src), tmp)
-            os.replace(tmp, dst)
-        finally:
-            if os.path.lexists(tmp):
-                os.unlink(tmp)
-        return
-    tmp = _private_tmp(dst)
+        os.symlink(os.readlink(src), tmp)
+    else:
+        tmp = _private_tmp(dst)
     try:
-        shutil.copyfile(src, tmp)
-        shutil.copystat(src, tmp)
-        os.chmod(tmp, _mode(src))
-        os.replace(tmp, dst)
+        if not src.is_symlink():
+            shutil.copyfile(src, tmp)
+            shutil.copystat(src, tmp)
+            os.chmod(tmp, _mode(src))
+        if _place(tmp, dst):
+            done["copied"] += 1
+        else:
+            done["skipped"].append(str(dst))
     finally:
         if os.path.lexists(tmp):
             os.unlink(tmp)
+    return done
 
 
 @locked
-def bring_back(pair: Pair, rel: str) -> None:
-    """Copy something that exists only on the NAS back to this machine."""
+def bring_back(pair: Pair, rel: str) -> dict:
+    """Copy something from the NAS back to this machine. Anything already here is left as it is.
+    Returns {"copied": n, "skipped": [paths here that were left alone]}."""
     need_both(pair)
     src = _safe(pair.remote, rel)
     if not os.path.lexists(src):
         raise SyncError("It's no longer on the NAS.")
-    _copy(src, _safe(pair.local, rel))
+    res = _copy(src, _safe(pair.local, rel))
+    return {"copied": res["copied"], "skipped": [os.path.relpath(x, pair.local) for x in res["skipped"]]}
 
 
 @locked
@@ -1456,6 +1496,22 @@ def recover_pending(pair: Pair, aid: str) -> int:
     return n
 
 
+def _trash_items(batch: Path) -> list[tuple[str, int, bool]]:
+    """(path, size, is an empty folder) for every file, link and empty folder in a trash batch."""
+    out = []
+    for base, dirs, files in os.walk(batch):
+        here = os.path.relpath(base, batch)
+        rel = lambda n: n if here == "." else os.path.join(here, n)
+        for d in dirs:
+            if os.path.islink(os.path.join(base, d)):
+                out.append((rel(d), os.lstat(os.path.join(base, d)).st_size, False))
+        for f in files:
+            out.append((rel(f), os.lstat(os.path.join(base, f)).st_size, False))
+        if here != "." and not dirs and not files:
+            out.append((here, 0, True))
+    return sorted(out)
+
+
 def list_trash(pair: Pair) -> list[dict]:
     need_nas(pair)
     root = Path(pair.remote, TRASH)
@@ -1465,8 +1521,9 @@ def list_trash(pair: Pair) -> list[dict]:
             if not batch.is_dir():
                 continue
             when, _, host = batch.name.rpartition("_")
-            for p, (size, _) in sorted(walk_files(str(batch), skip=()).items()):
-                out.append({"batch": batch.name, "path": p, "size": size, "when": when.replace("_", " "), "host": host})
+            when = re.sub(r"-\d+$", "", when).replace("_", " ")
+            for p, size, is_dir in _trash_items(batch):
+                out.append({"batch": batch.name, "path": p, "size": size, "when": when, "host": host, "dir": is_dir})
     return out
 
 
@@ -1519,13 +1576,17 @@ def restore_backup(pair: Pair, file: str, orig: str) -> str:
     """Put an old version back. Never overwrites: a file in the way gets a new name beside it."""
     need_local(pair)
     src = _safe(str(pair.backups), file)
-    dst = _safe(pair.local, orig)
-    if os.path.lexists(dst):
-        base = f"{dst.stem} (restored {datetime.now():%Y-%m-%d %H%M%S})"
-        dst = dst.with_name(base + dst.suffix)
-    _copy(src, dst)
-    os.utime(dst)
-    return os.path.relpath(dst, pair.local)
+    first = _safe(pair.local, orig)
+    if not src.is_file():
+        raise SyncError("That old version is no longer there.")
+    stamp = f"{datetime.now():%Y-%m-%d %H%M%S}"
+    names = [first] + [first.with_name(f"{first.stem} (restored {stamp}{'' if k == 1 else f' {k}'}){first.suffix}")
+                       for k in range(1, 1000)]
+    for dst in names:
+        if _copy(src, dst)["copied"]:
+            os.utime(dst)
+            return os.path.relpath(dst, pair.local)
+    raise SyncError("Couldn't find a free name to restore it under.")
 
 
 def list_conflicts(pair: Pair) -> list[dict]:
@@ -1558,9 +1619,13 @@ def settle_conflict(pair: Pair, item: dict, use_copy: bool) -> None:
         raise SyncError(f"“{item['orig']}” isn't a plain file any more. Nothing was changed.")
     if use_copy:
         if orig.exists():
-            kept = pair.backups / f"{item['orig']}"
-            kept = kept.with_name(f".bak.{int(time.time())}.{kept.name}")
-            _copy(orig, kept)
+            base = pair.backups / f"{item['orig']}"
+            for k in range(1000):       # never replace the file without its backup in place
+                kept = base.with_name(f".bak.{int(time.time()) + k}.{base.name}")
+                if _copy(orig, kept)["copied"]:
+                    break
+            else:
+                raise SyncError("Couldn't save the current version first. Nothing was changed.")
         keep_mode = _mode(orig if orig.exists() else copy)      # the file keeps its own permissions
         tmp = _private_tmp(orig)
         try:

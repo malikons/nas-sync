@@ -809,3 +809,61 @@ def test_cli_reports_os_errors_without_a_traceback(w, capsys):
     assert cli.main() == 1
     out = capsys.readouterr()
     assert "data folder" in out.out + out.err and "Traceback" not in out.out + out.err
+
+
+def test_trash_shows_and_restores_empty_folders_and_links(w):
+    a, *_ = three(w); w.use("a"); p = w.pairs["a"]
+    (w.nas / "empty").mkdir(); os.symlink("sub dir", w.nas / "dirlink")
+    c.delete_everywhere(p, ["empty", "dirlink"])
+    items = {x["path"]: x for x in c.list_trash(p)}
+    assert {"empty", "dirlink"} <= set(items)
+    for x in items.values():
+        if x["path"] in ("empty", "dirlink"):
+            c.restore_trash(p, x["batch"], x["path"])
+    assert (w.nas / "empty").is_dir() and os.readlink(w.nas / "dirlink") == "sub dir"
+
+
+class FixedClock(c.datetime):
+    @classmethod
+    def now(cls, tz=None):
+        return cls(2026, 12, 28, 20, 15, 0)
+
+
+def test_two_deletes_in_one_second_keep_both_versions(w):
+    a, *_ = three(w); w.use("a"); p = w.pairs["a"]
+    w.mp.setattr(c, "datetime", FixedClock)
+    c.delete_everywhere(p, ["one.txt"])
+    put(w.nas / "one.txt", "second version"); c.delete_everywhere(p, ["one.txt"])
+    got = sorted((x["batch"], x["path"]) for x in c.list_trash(p) if x["path"] == "one.txt")
+    assert len(got) == 2 and got[0][0] != got[1][0]
+    texts = sorted((w.nas / c.TRASH / b / r).read_text() for b, r in got)
+    assert texts == ["1", "second version"]
+    assert all(x["when"] == "2026-12-28 201500" for x in c.list_trash(p))
+
+
+def test_restoring_an_old_version_twice_never_skips(w):
+    w.add("a"); w.use("a"); p = w.pairs["a"]
+    w.mp.setattr(c, "datetime", FixedClock)
+    put(Path(p.local) / "s.txt", "current"); put(Path(p.backups) / ".bak.1.s.txt", "old")
+    r1 = c.restore_backup(p, ".bak.1.s.txt", "s.txt"); r2 = c.restore_backup(p, ".bak.1.s.txt", "s.txt")
+    assert r1 != r2 and (Path(p.local) / r1).read_text() == (Path(p.local) / r2).read_text() == "old"
+    assert (Path(p.local) / "s.txt").read_text() == "current"
+
+
+def test_bring_back_says_what_it_left_alone(w):
+    a, *_ = three(w); w.use("a"); p = w.pairs["a"]
+    put(w.nas / "d/x.txt", "nas x"); put(w.nas / "d/y.txt", "nas y"); put(a / "d/x.txt", "mine")
+    res = c.bring_back(p, "d")
+    assert res == {"copied": 1, "skipped": ["d/x.txt"]} and (a / "d/x.txt").read_text() == "mine"
+
+
+def test_settling_never_replaces_without_a_backup(w):
+    a, b, d = three(w)
+    put(a / "one.txt", "from a", -20); put(b / "one.txt", "from bb", -5)
+    w.sync("a", "b", "a", "b")
+    con = c.list_conflicts(w.pairs["a"])[0]; p = w.pairs["a"]
+    w.use("a"); w.mp.setattr(c.time, "time", lambda: 1798500000.0)
+    put(Path(p.backups) / ".bak.1798500000.one.txt", "an older backup")       # the name it would use
+    c.settle_conflict(p, con, True)
+    assert (Path(p.backups) / ".bak.1798500000.one.txt").read_text() == "an older backup"
+    assert (Path(p.backups) / ".bak.1798500001.one.txt").read_text() == "from bb"

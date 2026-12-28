@@ -171,6 +171,18 @@ class Sub(Screen):
         self.app.call_from_thread(self.notify, text, timeout=6, markup=False)
 
 
+def copied_text(results: list[dict]) -> str:
+    """What bring_back() did, in a sentence: what was copied and what was left alone."""
+    n = sum(r["copied"] for r in results)
+    skipped = [x for r in results for x in r["skipped"]]
+    text = f"Copied {plural(n, 'file')} to this computer." if n else "Nothing needed copying."
+    if skipped:
+        text += (f" {plural(len(skipped), 'item')} already here {'was' if len(skipped) == 1 else 'were'} left as "
+                 f"{'it is' if len(skipped) == 1 else 'they are'}: " + ", ".join(skipped[:3]) +
+                 ("…" if len(skipped) > 3 else "") + ".")
+    return text
+
+
 # ------------------------------------------------------------------ setup wizard
 class Wizard(Screen):
     BINDINGS = [Binding("escape", "back", "Back")]
@@ -903,12 +915,11 @@ class Browse(Sub):
     def _copy(self, rels: list[str]) -> None:
         self.say("Copying…")
         try:
-            for r in rels:
-                core.bring_back(self.pair, r)
+            text = copied_text([core.bring_back(self.pair, r) for r in rels])
         except (SyncError, OSError) as e:
             self.fail(e)
         else:
-            self.say("Copied to this computer.")
+            self.say(text)
         self.app.call_from_thread(self.load)
 
 
@@ -1002,6 +1013,8 @@ class Review(Sub):
     def act(self, text: str, fn, sync: tuple | None = ()) -> None:
         try:
             more = fn()
+            if isinstance(more, str):       # fn says what actually happened
+                text = more
             if sync is not None:
                 core.start_run(self.pair, *sync, *(more if isinstance(more, tuple) else ()))
         except (SyncError, OSError) as e:
@@ -1044,7 +1057,7 @@ class Review(Sub):
             self.act(f"Settled {plural(len(got), 'conflict')}.", settle)
         elif b == "bring" and pick("#kept"):
             got = pick("#kept")
-            self.act("Copied back to this computer.", lambda: [core.bring_back(p, i["path"]) for i in got])
+            self.act("Copied back to this computer.", lambda: copied_text([core.bring_back(p, i["path"]) for i in got]))
         elif b == "everywhere" and pick("#kept"):
             got = [i["path"] for i in pick("#kept")]
 
